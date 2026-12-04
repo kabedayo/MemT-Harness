@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Node (frontend/dist is committed on purpose: prebuilt bundle, no Node needed at runtime)
+node_modules/
+frontend/tsconfig.tsbuildinfo
+
+# Local settings & model state (never commit)
+.env
+*.gguf
+*.ledger.json
