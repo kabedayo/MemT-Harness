@@ -19,6 +19,7 @@ from .config import DEFAULT_CONFIG_PATH, ConfigManager, ConfigUpdate, ProfileUps
 from .handover import prepare_handover
 from .llama_client import LlamaServerClient
 from .memories import MemoryRegistry, MemorySlot
+from .read_gate import append_index, backfill_index, decide_gate, load_index
 from .openai_proxy import OpenAIMemTProxy
 from .server_manager import ManagedServerManager
 from .sessions import SessionStore
@@ -146,6 +147,9 @@ def create_app(
     turn_lock = asyncio.Lock()
     active_cancel_event: dict[str, asyncio.Event | None] = {"event": None}
     recent_turns: list[dict[str, str]] = []
+    # 話題ゲートの継続状態（同一セッション・同一スロットでの直前ターンの判定結果）
+    gate_state: dict[str, Any] = {"on": None, "slot_id": None, "session_id": None}
+    gate_index_ready: set[str] = set()
 
     # --- ハーネス全体の停止（UI の停止ボタン用） ---
     shutdown_state: dict[str, bool] = {"requested": False}
@@ -687,6 +691,36 @@ def create_app(
                         await asyncio.sleep(0.3)
 
                 watcher = asyncio.create_task(watch_disconnect())
+                # 話題ゲート付き想起: このターンで MemT 読み出しを効かせるか判定する
+                gate_slot = memory_registry.active_for_profile(cfg_mgr.config.active_profile_id)
+                gate_slot_dir: Path | None = None
+                memt_read_arg: bool | None = None
+                gate_reason = "disabled"
+                gate_flipped = False
+                if cfg_mgr.config.memt_read_gate and gate_slot is not None:
+                    gate_slot_dir = memory_registry.slot_dir(gate_slot)
+                    if gate_slot.id not in gate_index_ready:
+                        try:
+                            recs = []
+                            for s in sessions.list_summaries(limit=500):
+                                if s.memory_slot_id == gate_slot.id:
+                                    rec = sessions.get(s.id)
+                                    if rec is not None:
+                                        recs.append(rec)
+                            backfill_index(gate_slot_dir, recs)
+                        except Exception:
+                            pass
+                        gate_index_ready.add(gate_slot.id)
+                    prev_on = (
+                        gate_state["on"]
+                        if gate_state["slot_id"] == gate_slot.id
+                        and gate_state["session_id"] == req.session_id
+                        else None
+                    )
+                    decision = decide_gate(req.message, load_index(gate_slot_dir), prev_on)
+                    memt_read_arg = decision.read
+                    gate_reason = decision.reason
+                    gate_flipped = prev_on is not None and decision.read != prev_on
                 # このターンで使う記憶スロットをセッションへ記録する
                 if req.session_id:
                     try:
@@ -713,6 +747,9 @@ def create_app(
                         recent_history=list(recent_turns),
                         cancel_event=cancel_event,
                         handover_summary=handover_summary,
+                        memt_read=memt_read_arg,
+                        gate_reason=gate_reason,
+                        gate_flipped=gate_flipped,
                     ):
                         if event.get("type") == "turn_complete" and not event.get("aborted"):
                             u_sum = str(event.get("user_summary") or "").strip()
@@ -721,6 +758,19 @@ def create_app(
                                 recent_turns.append({"user": u_sum, "assistant": a_sum})
                                 if len(recent_turns) > 20:
                                     del recent_turns[:-20]
+                            if memt_read_arg is not None and gate_slot is not None:
+                                gate_state["on"] = memt_read_arg
+                                gate_state["slot_id"] = gate_slot.id
+                                gate_state["session_id"] = req.session_id
+                                if u_sum and a_sum and gate_slot_dir is not None:
+                                    try:
+                                        append_index(
+                                            gate_slot_dir,
+                                            user_summary=u_sum,
+                                            assistant_summary=a_sum,
+                                        )
+                                    except Exception:
+                                        pass
                             event["preview_files"] = list_preview_html_files()
                             event["recent_turns_count"] = len(recent_turns)
                         payload = json.dumps(event, ensure_ascii=False)

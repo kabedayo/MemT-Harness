@@ -45,6 +45,7 @@ import type {
   LedgerData,
   LiveProgress,
   ManagedServerInfo,
+  MemtGateInfo,
   MemorySlot,
   PlanStep,
   ProxyStats,
@@ -632,11 +633,13 @@ export function App() {
             setProgress({ active: false, phase: "error", step: 0, detail: msg });
           } else if (type === "turn_complete") {
             const turnStats = ev.stats as ChatTurn["stats"] | undefined;
+            const gateInfo = (ev as unknown as { memt_gate?: MemtGateInfo }).memt_gate;
             patchAssistant((cur) => ({
               ...cur,
               text: String(ev.final_reply || ""),
               duration_ms: Number(ev.duration_ms || 0),
               stats: turnStats,
+              memt_gate: gateInfo ?? cur.memt_gate,
             }));
             if (Array.isArray(ev.preview_files)) {
               const pFiles = ev.preview_files.map(String);

@@ -29,6 +29,19 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+const GATE_REASON_LABELS: Record<string, string> = {
+  recall_trigger: "想起トリガー",
+  personal: "個人カテゴリ",
+  topic_match: "話題一致",
+  continuation: "話題継続",
+  off: "無関係",
+  disabled: "ゲート無効",
+};
+
+function gateReasonLabel(reason: string): string {
+  return GATE_REASON_LABELS[reason] ?? reason;
+}
+
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
 
@@ -237,6 +250,21 @@ export function MessageBubble({
             >
               <Gauge size={11} />
               {turn.stats.tok_per_sec.toFixed(1)} tok/s · {turn.stats.predicted_tokens} tok
+            </span>
+          )}
+          {turn.memt_gate && (
+            <span
+              className="pill"
+              title={
+                turn.memt_gate.read
+                  ? `話題ゲート判定: 記憶ON（理由: ${gateReasonLabel(turn.memt_gate.reason)}）`
+                  : "話題ゲート判定: 記憶OFF（関係ない話題と判定）"
+              }
+            >
+              <Database size={11} />
+              {turn.memt_gate.read
+                ? `記憶ON（${gateReasonLabel(turn.memt_gate.reason)}）`
+                : "記憶OFF"}
             </span>
           )}
           {typeof turn.duration_ms === "number" && (

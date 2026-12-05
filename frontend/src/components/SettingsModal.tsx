@@ -145,6 +145,7 @@ export function SettingsModal({
           verify_max_rounds: Number(draft.verify_max_rounds ?? 2),
           verify_max_steps: Number(draft.verify_max_steps ?? 30),
           handover_enabled: draft.handover_enabled ?? false,
+          memt_read_gate: draft.memt_read_gate ?? true,
           parallel_tool_calls: draft.parallel_tool_calls,
           planning_mode: draft.planning_mode,
           proxy_auto_commit: draft.proxy_auto_commit,
@@ -576,6 +577,18 @@ export function SettingsModal({
                     checked={draft.handover_enabled ?? false}
                     onChange={(e) =>
                       setDraft((c) => ({ ...c, handover_enabled: e.target.checked }))
+                    }
+                  />
+                </label>
+                <label className="toggle-row">
+                  <span>
+                    話題ゲート付き想起（関係する話題のときだけ記憶（MemT）を読み出す。想起の言い回し・名前や好きなもの等の話題・直前の話題の継続では自動で ON になる。切ると記憶は常時読み出し）
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.memt_read_gate ?? true}
+                    onChange={(e) =>
+                      setDraft((c) => ({ ...c, memt_read_gate: e.target.checked }))
                     }
                   />
                 </label>

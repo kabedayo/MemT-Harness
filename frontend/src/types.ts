@@ -127,6 +127,7 @@ export interface HarnessConfig {
   verify_max_rounds: number;
   verify_max_steps: number;
   handover_enabled: boolean;
+  memt_read_gate: boolean;
   parallel_tool_calls: boolean;
   planning_mode: boolean;
   proxy_auto_commit: boolean;
@@ -227,6 +228,12 @@ export interface TurnStats {
   prompt_tok_per_sec: number | null;
 }
 
+export interface MemtGateInfo {
+  read: boolean;
+  reason: string;
+  flipped?: boolean;
+}
+
 export interface ChatTurn {
   id: string;
   role: "user" | "assistant";
@@ -236,6 +243,7 @@ export interface ChatTurn {
   commit?: CommitInfo;
   duration_ms?: number;
   stats?: TurnStats;
+  memt_gate?: MemtGateInfo;
   error?: string;
   createdAt: number;
 }

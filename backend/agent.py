@@ -856,6 +856,9 @@ class AgentRunner:
         recent_history: list[dict[str, str]] | None = None,
         cancel_event: asyncio.Event | None = None,
         handover_summary: str | None = None,
+        memt_read: bool | None = None,
+        gate_reason: str = "disabled",
+        gate_flipped: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         turn_id = uuid.uuid4().hex[:10]
         t_start = time.perf_counter()
@@ -879,6 +882,9 @@ class AgentRunner:
                 ),
             }
             return
+
+        # 話題ゲート: MemT の無いサーバーには memt_read フィールド自体を送らない
+        effective_memt_read = memt_read if (memt_read is not None and status.memt_enabled) else None
 
         # 依頼に添付された参照画像は、検収で view_image に渡せるよう
         # ワークスペース内（.harness_refs/）へ実体化しておく。
@@ -1084,7 +1090,8 @@ class AgentRunner:
                             max_tokens=eff_max_tokens,
                             enable_thinking=eff_thinking,
                             parallel_tool_calls=self.config.parallel_tool_calls,
-                            cache_prompt=(step > 1),
+                            cache_prompt=(step > 1) and not gate_flipped,
+                            **({"memt_read": effective_memt_read} if effective_memt_read is not None else {}),
                             cancel_event=cancel_event,
                         ):
                             if ev.kind == "reasoning":
@@ -1654,6 +1661,11 @@ class AgentRunner:
             "steps": steps_run,
             "duration_ms": int((time.perf_counter() - t_start) * 1000),
             "stats": stats,
+            "memt_gate": {
+                "read": memt_read if memt_read is not None else True,
+                "reason": gate_reason,
+                "flipped": gate_flipped,
+            },
             "verification": {
                 "triggered": verify_triggered,
                 "rounds": verify_rounds_used,

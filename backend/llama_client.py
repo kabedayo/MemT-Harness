@@ -158,6 +158,7 @@ class LlamaServerClient:
         enable_thinking: bool = False,
         parallel_tool_calls: bool = True,
         cache_prompt: bool = True,
+        memt_read: bool | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[StreamEvent]:
         payload: dict[str, Any] = {
@@ -172,6 +173,8 @@ class LlamaServerClient:
             "cache_prompt": cache_prompt,
             "chat_template_kwargs": {"enable_thinking": enable_thinking},
         }
+        if memt_read is not None:
+            payload["memt_read"] = memt_read
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
