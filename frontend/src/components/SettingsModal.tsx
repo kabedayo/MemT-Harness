@@ -143,6 +143,7 @@ export function SettingsModal({
           max_tokens: Number(draft.max_tokens),
           max_steps: Number(draft.max_steps),
           verify_max_rounds: Number(draft.verify_max_rounds ?? 2),
+          verify_max_steps: Number(draft.verify_max_steps ?? 30),
           parallel_tool_calls: draft.parallel_tool_calls,
           planning_mode: draft.planning_mode,
           proxy_auto_commit: draft.proxy_auto_commit,
@@ -395,7 +396,10 @@ export function SettingsModal({
               </div>
 
               <div className="field-group">
-                <span className="field-label">1 ターンの最大ツール実行ステップ数</span>
+                <span className="field-label">
+                  <span>1 ターンの最大ツール実行ステップ数</span>
+                  <span>本体の作業ステップの上限。届かなかった作業は未完として報告され、成果物があれば検収へ移行します</span>
+                </span>
                 <input
                   type="number"
                   min={1}
@@ -423,6 +427,26 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="field-group">
+                <span className="field-label">
+                  <span>検収フェーズの最大ステップ数</span>
+                  <span>検収だけに使えるステップの上限（本体とは別枠）。0 = 無制限。これらの上限は再起動なしで次のターンから反映されます</span>
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={999}
+                  className="text-input mono"
+                  value={draft.verify_max_steps ?? 30}
+                  onChange={(e) =>
+                    setDraft((c) => ({
+                      ...c,
+                      verify_max_steps: e.target.value === "" ? 30 : Number(e.target.value),
+                    }))
+                  }
+                />
               </div>
 
               <div className="field-group">

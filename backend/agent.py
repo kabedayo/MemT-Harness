@@ -319,13 +319,12 @@ def _parse_error_tool_result(
 # ステップ上限で本体が終了したターンも、成果物があれば検収へ移行する
 # （上限で切れたターンが未検収のまま終わる穴への対策。Q5 実走で、成果物が
 # 成立していたのに検収が skipped になった事例）。検収側のステップ消費は
-# 本体の max_steps とは別の枠（_VERIFY_STEP_BUDGET）で数える。
+# 本体の max_steps とは別の枠（config.verify_max_steps）で数える。
 
-# 検収フェーズ専用のステップ予算。本体ターンの max_steps とは別枠で数え、
-# 検収が始まった時点（通常のドラフト応答・ステップ上限到達のどちらでも）
-# からこのステップ数だけ生成・ツール実行を許可する。周回上限
-# （verify_max_rounds）に加えて、検収側の暴走を防ぐための天井。
-_VERIFY_STEP_BUDGET = 30
+# 検収フェーズ専用のステップ予算は config.verify_max_steps（本体ターンの
+# max_steps とは別枠で数え、検収が始まった時点からそのステップ数だけ
+# 生成・ツール実行を許可する。0 = 無制限）。周回上限（verify_max_rounds）に
+# 加えて、検収側の暴走を防ぐための天井。
 
 ARTIFACT_MUTATION_TOOLS = ("write_file", "edit_file")
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -964,7 +963,7 @@ class AgentRunner:
             while True:
                 # --- ステップ予算の判定 ---------------------------------
                 # 本体ステップは config.max_steps まで。検収が始まった後は
-                # 検収専用の別枠（_VERIFY_STEP_BUDGET）で数える。
+                # 検収専用の別枠（config.verify_max_steps）で数える。
                 if not verify_triggered:
                     if main_steps_used >= self.config.max_steps:
                         # 本体がステップ上限に到達。成果物があるターンでは、
@@ -1021,14 +1020,15 @@ class AgentRunner:
                             "artifacts": artifacts_at_cap,
                             "trigger": "step_cap",
                         }
-                elif verify_steps_used >= _VERIFY_STEP_BUDGET:
+                elif self.config.verify_max_steps > 0 and verify_steps_used >= self.config.verify_max_steps:
                     # 検収側の別枠も使い切った。未検収を正直に注記して終える。
                     if not final_reply:
                         final_reply = (
                             f"（最大ステップ数 {self.config.max_steps} に到達したため停止しました）"
                         )
                     final_reply += (
-                        "\n【検収】検収が完了する前にステップ上限に達したため、"
+                        f"\n【検収】検収が完了する前に検収ステップ上限"
+                        f"（{self.config.verify_max_steps}）に達したため、"
                         "成果物は未検収の可能性があります。"
                     )
                     verify_status = "incomplete"

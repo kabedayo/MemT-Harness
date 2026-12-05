@@ -1155,3 +1155,68 @@ async def test_verification_missing_inventory_is_blocked(tmp_path: Path) -> None
     assert len(blocked) == 1
     assert blocked[0]["uninventoried"] == ["render.png"]
     assert _turn_complete(events)["verification"]["status"] == "passed"
+
+
+# --- 検収ステップ予算の設定化（verify_max_steps） -------------------------------
+
+
+def test_verify_max_steps_default_is_thirty() -> None:
+    assert HarnessConfig().verify_max_steps == 30
+
+
+def test_config_update_persists_verify_max_steps(tmp_path: Path) -> None:
+    from backend.config import ConfigManager, ConfigUpdate
+
+    path = tmp_path / "config.json"
+    mgr = ConfigManager(path)
+    assert mgr.config.verify_max_steps == 30
+    mgr.update(ConfigUpdate(verify_max_steps=7))
+    assert mgr.config.verify_max_steps == 7
+    # ファイルへ保存され、読み直しても保持される（= 次のターンから効く）
+    reloaded = ConfigManager(path)
+    assert reloaded.config.verify_max_steps == 7
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["verify_max_steps"] == 7
+
+
+@pytest.mark.asyncio
+async def test_verification_step_budget_cutoff_marks_incomplete(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "demo.txt", "content": "hello\n"}),
+            ("text", "demo.txt を作成しました。"),
+            # 検収フェーズ: 読み直しを続けるが、検収ステップ上限 (1) で打ち切られる
+            ("tool", "read_file", {"path": "demo.txt"}),
+            ("tool", "read_file", {"path": "demo.txt"}),
+            ("text", "検収結果: demo.txt の内容は依頼どおりでした。未達はありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path, verify_max_steps=1)
+    events = [ev async for ev in runner.run_turn(user_text="demo.txt に hello と書いて")]
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["triggered"] is True
+    assert complete["verification"]["status"] == "incomplete"
+    assert "未検収の可能性" in complete["final_reply"]
+    assert "検収ステップ上限（1）" in complete["final_reply"]
+    # 生成は 本体2回 + 検収1回 で止まり、それ以上進まない
+    assert len(client.chat_calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_verification_step_budget_zero_is_unlimited(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "demo.txt", "content": "hello\n"}),
+            ("text", "demo.txt を作成しました。"),
+            ("tool", "read_file", {"path": "demo.txt"}),
+            ("tool", "read_file", {"path": "demo.txt"}),
+            ("text", "検収結果: demo.txt の内容は依頼どおりでした。未達はありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path, verify_max_steps=0)  # 0 = 無制限
+    events = [ev async for ev in runner.run_turn(user_text="demo.txt に hello と書いて")]
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["status"] == "passed"
+    assert len(client.chat_calls) == 5

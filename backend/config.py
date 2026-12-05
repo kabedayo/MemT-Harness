@@ -132,6 +132,8 @@ class HarnessConfig(BaseModel):
     max_steps: int = Field(default=15, ge=1, le=100)
     # 検収ループの最大周回数（成果物があるターンで、報告前に依頼と成果物を照合する回数）。0 = 無制限
     verify_max_rounds: int = Field(default=2, ge=0, le=99)
+    # 検収フェーズ専用のステップ予算（本体の max_steps とは別枠で数える）。0 = 無制限
+    verify_max_steps: int = Field(default=30, ge=0, le=999)
     parallel_tool_calls: bool = True
     planning_mode: bool = True
     proxy_auto_commit: bool = True
@@ -163,6 +165,7 @@ class ConfigUpdate(BaseModel):
     max_tokens: int | None = Field(default=None, ge=64, le=131072)
     max_steps: int | None = Field(default=None, ge=1, le=100)
     verify_max_rounds: int | None = Field(default=None, ge=0, le=99)
+    verify_max_steps: int | None = Field(default=None, ge=0, le=999)
     parallel_tool_calls: bool | None = None
     planning_mode: bool | None = None
     proxy_auto_commit: bool | None = None
