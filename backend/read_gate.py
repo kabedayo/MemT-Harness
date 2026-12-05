@@ -68,8 +68,17 @@ BACKCHANNEL_PHRASES: frozenset[str] = frozenset({
 # これより短い発言は、重なりゼロでも継続側に倒す（ヒステリシス）。
 NEW_TOPIC_MIN_CHARS = 16
 # 話題一致とみなすための bigram 最小一致数と被覆率
-TOPIC_MIN_MATCHES = 2
-TOPIC_MIN_COVERAGE = 0.15
+TOPIC_MIN_MATCHES = 3
+TOPIC_MIN_COVERAGE = 0.22
+
+# 照合前に取り除く定型の依頼表現（話題の内容ではないため、一致の材料にしない）。
+# 実測で「教えてください」等の bigram が無関係な長文エントリへ誤一致したための対策。
+FORMULA_PHRASES: tuple[str, ...] = (
+    "教えてください", "教えて下さい", "教えて",
+    "お願いいたします", "おねがいします", "お願いします",
+    "してください", "してほしい",
+    "ください", "下さい",
+)
 
 _PUNCT_RE = re.compile(r"[\s、。・,.!?！？:：;；「」『』（）()\[\]【】…〜~\-_/\\|]+")
 _QUESTION_TAIL_RE = re.compile(r"(は|の|って|だ)\?$")
@@ -86,20 +95,29 @@ def _bigrams(normalized: str) -> set[str]:
     return {normalized[i : i + 2] for i in range(len(normalized) - 1)}
 
 
+def _match_normalize(text: str) -> str:
+    """照合専用の正規化: 定型の依頼表現を除いてから句読点を落とす。"""
+    stripped = text or ""
+    for phrase in FORMULA_PHRASES:
+        stripped = stripped.replace(phrase, "")
+    return normalize_text(stripped)
+
+
 def topic_coverage(user_text: str, entries: Iterable[dict[str, Any]]) -> tuple[float, int]:
     """ユーザー発言の bigram が索引エントリにどれだけ含まれるか。
 
     戻り値は (最大被覆率, その時の一致 bigram 数)。被覆率は
     「発言側 bigram のうちエントリに存在する割合」。
+    定型の依頼表現（教えてください等）は両側から除いて照合する。
     """
-    grams = _bigrams(normalize_text(user_text))
+    grams = _bigrams(_match_normalize(user_text))
     if not grams:
         return 0.0, 0
     best_cov = 0.0
     best_hits = 0
     for entry in entries:
         combined = f"{entry.get('user', '')} {entry.get('assistant', '')}"
-        entry_grams = _bigrams(normalize_text(combined))
+        entry_grams = _bigrams(_match_normalize(combined))
         hits = len(grams & entry_grams)
         if hits:
             cov = hits / len(grams)
