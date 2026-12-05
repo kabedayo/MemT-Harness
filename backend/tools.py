@@ -38,6 +38,10 @@ MAX_IMAGE_DIMENSION = 1024
 # 検索は API キー不要の HTML 版エンドポイントを使う（キー・登録なしで使えるため）。
 # 主軸は Bing HTML 版: DuckDuckGo HTML 版は実測でボット判定（HTTP 202）を返し
 # 実用にならなかったため、DDG はフォールバックに回している。
+# Google はキーなし HTML では JavaScript 有効化ページしか返らず（通常クエリでも
+# 同じ壁で結果が取れない）、実測の結果採用していない。
+# Bing は成人向け等のクエリでフィルタにより無関係な結果だけを返すことがある
+# ため、関連性チェック（_results_relevant）で弾いて次のエンジンへ落とす。
 WEB_SEARCH_ENDPOINT = "https://html.duckduckgo.com/html/"
 BING_SEARCH_ENDPOINT = "https://www.bing.com/search"
 WEB_SEARCH_MAX_RESULTS = 5
@@ -1052,6 +1056,47 @@ def _extract_page_text(html_text: str) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+# クエリに含まれていても関連性判定の材料にならない汎用語。
+WEB_SEARCH_GENERIC_TOKENS = {
+    "おすすめ", "人気", "感想", "評価", "一覧", "まとめ", "ランキング",
+    "無料", "最新", "情報", "とは", "について", "方法", "やり方",
+}
+
+
+def _query_needles(query: str) -> set[str]:
+    """関連性判定用にクエリを断片化する。英数字の語は単語そのもの、
+    日本語などは文字バイグラム（3字以下は語そのもの）を使う。"""
+    needles: set[str] = set()
+    for token in re.split(r"\s+", query.strip().lower()):
+        t = token.strip()
+        if len(t) < 2 or t in WEB_SEARCH_GENERIC_TOKENS:
+            continue
+        if re.fullmatch(r"[a-z0-9_\-\.]+", t):
+            needles.add(t)
+        elif len(t) <= 3:
+            needles.add(t)
+        else:
+            needles.update(t[i : i + 2] for i in range(len(t) - 1))
+    return needles
+
+
+def _results_relevant(query: str, results: list[dict[str, str]]) -> bool:
+    """検索結果がクエリと無関係でないか。Bing は一部のクエリでフィルタにより
+    無関係なページだけを返す（実測）。その結果をモデルへ渡すと「的外れなので
+    再検索」を繰り返すループの原因になるため、クエリ断片が結果のどこにも
+    現れない場合は結果なしと同じ扱いにして次のエンジンへ落とす。
+    判定材料が無いクエリ（汎用語のみ等）は、通常クエリを壊さないよう
+    常に関連ありとみなす。"""
+    needles = _query_needles(query)
+    if not needles:
+        return True
+    for r in results:
+        haystack = f"{r.get('title', '')} {r.get('snippet', '')} {r.get('url', '')}".lower()
+        if any(n in haystack for n in needles):
+            return True
+    return False
+
+
 async def _tool_web_search(args: dict[str, Any]) -> ToolResult:
     query = str(args.get("query", "")).strip()
     if not query:
@@ -1062,6 +1107,7 @@ async def _tool_web_search(args: dict[str, Any]) -> ToolResult:
         ("duckduckgo", f"{WEB_SEARCH_ENDPOINT}?{encoded}", _parse_ddg_results),
     ]
     last_error = ""
+    saw_irrelevant = False
     results: list[dict[str, str]] = []
     engine_used = ""
     for engine, url, parser in attempts:
@@ -1079,12 +1125,29 @@ async def _tool_web_search(args: dict[str, Any]) -> ToolResult:
         if status != 200:
             last_error = f"{engine}: HTTP {status}"
             continue
-        results = parser(_decode_body(body, content_type), WEB_SEARCH_MAX_RESULTS)
-        if results:
-            engine_used = engine
-            break
-        last_error = f"{engine}: 0件"
+        parsed = parser(_decode_body(body, content_type), WEB_SEARCH_MAX_RESULTS)
+        if not parsed:
+            last_error = f"{engine}: 0件"
+            continue
+        if not _results_relevant(query, parsed):
+            # フィルタ等で無関係な結果しか返らないケース。ゴミ結果をモデルへ
+            # 渡すと再検索ループになるため、結果なしと同様に次へ落とす。
+            saw_irrelevant = True
+            last_error = f"{engine}: クエリと無関係な結果のみ"
+            continue
+        results = parsed
+        engine_used = engine
+        break
     if not results:
+        if saw_irrelevant:
+            raise ToolError(
+                "検索結果がクエリと無関係なものしか返りませんでした"
+                "（検索エンジン側のフィルタで結果が置き換えられている可能性があります）。"
+                "キーワードを変えて web_search を繰り返しても改善しないことが多いので、"
+                "再検索を繰り返さず、既知の情報源（ピクシブ百科事典 dic.pixiv.net や DLsite など）を"
+                " web_fetch で直接読むか、見つからなかったと報告して終了してください。"
+                f"（詳細: {last_error}）"
+            )
         raise ToolError(f"検索結果を取得できませんでした（{last_error}）")
     lines = [f'Web検索結果: "{query}" ({len(results)}件)']
     for i, r in enumerate(results, 1):

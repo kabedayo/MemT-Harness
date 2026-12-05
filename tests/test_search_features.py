@@ -64,7 +64,7 @@ def mock_fetch(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.asyncio
 async def test_web_search_formats_results(tmp_path: Path, mock_fetch) -> None:
-    res = await execute_tool("web_search", {"query": "MemT ハーネス"}, str(tmp_path))
+    res = await execute_tool("web_search", {"query": "Example Page"}, str(tmp_path))
     assert res.ok
     # DDG リダイレクト URL が実 URL へ展開されている
     assert "https://example.com/page1" in res.model_output
@@ -74,7 +74,7 @@ async def test_web_search_formats_results(tmp_path: Path, mock_fetch) -> None:
     assert res.meta["count"] == 3
     assert res.meta["urls"][0] == "https://example.com/page1"
     # 検索エンドポイントへクエリが渡っている
-    assert "q=MemT" in mock_fetch["calls"][0]
+    assert "q=Example" in mock_fetch["calls"][0]
 
 
 BING_HTML = """
@@ -105,6 +105,50 @@ async def test_web_search_zero_results_is_error(tmp_path: Path, mock_fetch) -> N
     res = await execute_tool("web_search", {"query": "何もヒットしない"}, str(tmp_path))
     assert not res.ok
     assert "検索結果" in res.model_output
+
+
+BING_IRRELEVANT_HTML = """
+<html><body><ol id="b_results">
+<li class="b_algo"><h2><a href="https://www.nyny.co.jp/salon/112818/">美容室 NYNY 阪急西宮北口店</a></h2><div class="b_caption"><p>ヘアサロン・美容院のご予約はこちら</p></div></li>
+<li class="b_algo"><h2><a href="https://example.jp/lms/">WebClass ログイン</a></h2><div class="b_caption"><p>学習管理システムのログインページです</p></div></li>
+</ol></body></html>
+""".encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_web_search_irrelevant_results_become_guidance_error(tmp_path: Path, mock_fetch) -> None:
+    # Bing がフィルタで無関係な結果だけを返すケース: ゴミ結果をモデルへ渡すと
+    # 再検索ループになるため、直接取得への誘導を含むエラーにする
+    mock_fetch["response"] = ("https://www.bing.com/search", 200, "text/html; charset=utf-8", BING_IRRELEVANT_HTML)
+    res = await execute_tool("web_search", {"query": "触手エロ小説 おすすめ"}, str(tmp_path))
+    assert not res.ok
+    assert "無関係" in res.model_output
+    assert "web_fetch" in res.model_output
+
+
+BING_RELEVANT_HTML = """
+<html><body><ol id="b_results">
+<li class="b_algo"><h2><a href="https://dic.pixiv.net/a/%E8%A7%A6%E6%89%8B">触手 (しょくしゅ)とは【ピクシブ百科事典】</a></h2><div class="b_caption"><p>触手とは、イカやタコなどの頭足類が持つ腕のこと。創作における触手についても解説する。</p></div></li>
+</ol></body></html>
+""".encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_web_search_relevant_japanese_results_pass(tmp_path: Path, mock_fetch) -> None:
+    mock_fetch["response"] = ("https://www.bing.com/search", 200, "text/html; charset=utf-8", BING_RELEVANT_HTML)
+    res = await execute_tool("web_search", {"query": "触手エロ小説 おすすめ"}, str(tmp_path))
+    assert res.ok
+    assert res.meta["engine"] == "bing"
+    assert "ピクシブ百科事典" in res.model_output
+
+
+@pytest.mark.asyncio
+async def test_web_search_generic_only_query_skips_relevance_gate(tmp_path: Path, mock_fetch) -> None:
+    # 汎用語だけのクエリは判定材料が無いため、ゲートをかけず従来どおり返す
+    mock_fetch["response"] = ("https://www.bing.com/search", 200, "text/html; charset=utf-8", BING_IRRELEVANT_HTML)
+    res = await execute_tool("web_search", {"query": "おすすめ ランキング"}, str(tmp_path))
+    assert res.ok
+    assert res.meta["count"] == 2
 
 
 @pytest.mark.asyncio
