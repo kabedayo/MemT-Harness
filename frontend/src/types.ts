@@ -29,6 +29,15 @@ export interface ManagedServerInfo {
 
 export type TemplateFamily = "auto" | "qwen4" | "qwen3" | "gemma";
 
+export interface SamplingOverride {
+  temperature?: number | null;
+  top_p?: number | null;
+  top_k?: number | null;
+  repeat_penalty?: number | null;
+  presence_penalty?: number | null;
+  frequency_penalty?: number | null;
+}
+
 export interface ModelProfile {
   id: string;
   name: string;
@@ -38,6 +47,10 @@ export interface ModelProfile {
   enable_thinking?: boolean | null;
   // システムプロンプトのプロファイル単位の上書き (null/空 = 既定の自動生成)
   system_prompt?: string | null;
+  // サンプリングのプロファイル単位の上書き (null = 全体設定/サーバー既定に従う)
+  // sampling_chat: 会話・創作用 / sampling_agent: ツール作業用（安定側）
+  sampling_chat?: SamplingOverride | null;
+  sampling_agent?: SamplingOverride | null;
   launch: ServerLaunchConfig;
 }
 

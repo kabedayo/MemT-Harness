@@ -66,6 +66,21 @@ class ServerLaunchUpdate(BaseModel):
     ld_library_path: str | None = None
 
 
+class SamplingOverride(BaseModel):
+    """サンプリングパラメータの部分上書き（プロファイル単位）。
+
+    各項目 None = 上書きしない（全体設定または llama-server 既定に従う）。
+    llama-server の OpenAI 互換 API が受け付ける項目だけを持つ。
+    """
+
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=0, le=1000)
+    repeat_penalty: float | None = Field(default=None, ge=0.5, le=2.0)
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    frequency_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+
+
 class ModelProfile(BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:8])
     name: str
@@ -79,6 +94,14 @@ class ModelProfile(BaseModel):
     # 固定の指示文ブロックだけを差し替え、ワークスペース一覧・台帳・引き継ぎの
     # 動的セクションは従来どおり後ろに付く。"{workspace_dir}" は実際のパスに置換される。
     system_prompt: str | None = None
+    # プロファイル単位のサンプリング上書き（会話用／エージェント用の2系統）。
+    # sampling_chat: そのターンでツールをまだ実行していないステップ用
+    #   （雑談・創作など。長文生成の同一文ループ対策に温度と反復抑制を使う）。
+    # sampling_agent: ツール実行後のステップ・検収・回復再生成用（安定側）。
+    # None = その系統の上書きなし。項目ごとの None は「その項目は上書きしない」。
+    # 切替判定は agent.resolve_sampling と run_turn 側で行う。
+    sampling_chat: SamplingOverride | None = None
+    sampling_agent: SamplingOverride | None = None
     launch: ServerLaunchConfig = Field(default_factory=ServerLaunchConfig)
 
 
@@ -209,6 +232,8 @@ class ProfileUpsert(BaseModel):
     template_family: TemplateFamily = "auto"
     enable_thinking: bool | None = None
     system_prompt: str | None = None
+    sampling_chat: SamplingOverride | None = None
+    sampling_agent: SamplingOverride | None = None
     launch: ServerLaunchConfig = Field(default_factory=ServerLaunchConfig)
 
 
@@ -332,6 +357,8 @@ class ConfigManager:
             template_family=item.template_family,
             enable_thinking=item.enable_thinking,
             system_prompt=item.system_prompt,
+            sampling_chat=item.sampling_chat,
+            sampling_agent=item.sampling_agent,
             launch=item.launch,
         )
         prof_dict = prof.model_dump()

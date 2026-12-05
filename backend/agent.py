@@ -145,6 +145,40 @@ def resolve_enable_thinking(config: HarnessConfig) -> bool:
     return config.enable_thinking
 
 
+SAMPLING_PARAM_KEYS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "repeat_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+)
+
+
+def resolve_sampling(config: HarnessConfig, *, agent_mode: bool) -> dict[str, Any]:
+    """生成時の実効サンプリングパラメータを決める（会話用／エージェント用）。
+
+    土台は全体設定（temperature のみ。残りは None = llama-server 既定）。
+    アクティブプロファイルに sampling_chat / sampling_agent の上書きがあれば、
+    モードに対応する側の「None でない項目」だけを上書きする。
+    会話用 = そのターンでツールをまだ実行していないステップ（雑談・創作）。
+    エージェント用 = ツール実行後のステップ・検収・回復再生成（安定側）。
+    どちらのモードでも上書きが無ければ従来どおり全体設定だけで生成する。
+    """
+    params: dict[str, Any] = {key: None for key in SAMPLING_PARAM_KEYS}
+    params["temperature"] = config.temperature
+    profile = config.get_active_profile()
+    override = None
+    if profile is not None:
+        override = profile.sampling_agent if agent_mode else profile.sampling_chat
+    if override is not None:
+        for key in SAMPLING_PARAM_KEYS:
+            value = getattr(override, key)
+            if value is not None:
+                params[key] = value
+    return params
+
+
 def _parse_tool_arguments(raw_args: str) -> tuple[dict[str, Any], str | None]:
     raw = (raw_args or "").strip()
     if not raw:
@@ -1031,6 +1065,8 @@ class AgentRunner:
             yield {"type": "ledger_update", "ledger": ledger}
 
         base_enable_thinking = resolve_enable_thinking(self.config)
+        chat_sampling = resolve_sampling(self.config, agent_mode=False)
+        agent_sampling = resolve_sampling(self.config, agent_mode=True)
         active_profile = self.config.get_active_profile()
         prompt_override = active_profile.system_prompt if active_profile is not None else None
 
@@ -1187,10 +1223,18 @@ class AgentRunner:
                     aborted = True
                     break
 
+                # サンプリング切替（会話用／エージェント用）: このターンで
+                # ツールをまだ実行していなければ会話用、ツール実行後と
+                # 検収フェーズではエージェント用（安定側）を使う。判定は
+                # ステップ開始時点の状態だけで行う（生成前）。
+                step_agent_mode = verify_triggered or bool(tool_results)
+                step_sampling = agent_sampling if step_agent_mode else chat_sampling
+
                 yield {
                     "type": "phase",
                     "phase": "thinking",
                     "step": step,
+                    "sampling_mode": "agent" if step_agent_mode else "chat",
                     "detail": f"ステップ {step}: モデルが応答を生成中...",
                 }
 
@@ -1222,8 +1266,19 @@ class AgentRunner:
                             temperature=(
                                 retry_temperature
                                 if retry_temperature is not None
-                                else self.config.temperature
+                                else step_sampling["temperature"]
                             ),
+                            **{
+                                key: step_sampling[key]
+                                for key in (
+                                    "top_p",
+                                    "top_k",
+                                    "repeat_penalty",
+                                    "presence_penalty",
+                                    "frequency_penalty",
+                                )
+                                if step_sampling[key] is not None
+                            },
                             max_tokens=eff_max_tokens,
                             enable_thinking=eff_thinking,
                             parallel_tool_calls=self.config.parallel_tool_calls,
@@ -1321,7 +1376,7 @@ class AgentRunner:
                             ) from exc
                         level = min(parse_failure_counter[0], 3)
                         retry_temperature = _retry_temperature(
-                            self.config.temperature, parse_retries
+                            agent_sampling["temperature"], parse_retries
                         )
                         truncated = _looks_like_truncation(str(exc))
                         logger.warning(

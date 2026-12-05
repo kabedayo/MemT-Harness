@@ -28,12 +28,72 @@ import type {
   ModelProfile,
   ProxyStats,
   ServerLaunchConfig,
+  SamplingOverride,
   ServerStatus,
   TemplateFamily,
 } from "../types";
 
 const CTX_PRESETS = [8192, 16384, 32768, 65536, 131072];
 const MAX_TOKEN_PRESETS = [2048, 4096, 8192, 16384];
+
+const SAMPLING_FIELD_DEFS: {
+  key: keyof SamplingOverride;
+  label: string;
+  step: number;
+  min: number;
+  max: number;
+}[] = [
+  { key: 'temperature', label: 'temperature', step: 0.05, min: 0, max: 2 },
+  { key: 'repeat_penalty', label: 'repeat_penalty', step: 0.01, min: 0.5, max: 2 },
+  { key: 'top_p', label: 'top_p', step: 0.01, min: 0, max: 1 },
+  { key: 'top_k', label: 'top_k', step: 1, min: 0, max: 1000 },
+  { key: 'presence_penalty', label: 'presence_penalty', step: 0.1, min: -2, max: 2 },
+  { key: 'frequency_penalty', label: 'frequency_penalty', step: 0.1, min: -2, max: 2 },
+];
+
+function SamplingFields({
+  value,
+  onChange,
+}: {
+  value: SamplingOverride | null;
+  onChange: (v: SamplingOverride | null) => void;
+}) {
+  const cur: SamplingOverride = value ?? {};
+  const setKey = (key: keyof SamplingOverride, raw: string) => {
+    const next: SamplingOverride = { ...cur };
+    if (raw.trim() === '') {
+      next[key] = null;
+    } else {
+      const n = Number(raw);
+      if (Number.isNaN(n)) return;
+      next[key] = n;
+    }
+    onChange(next);
+  };
+  return (
+    <div className='preset-row' style={{ flexWrap: 'wrap', gap: 8 }}>
+      {SAMPLING_FIELD_DEFS.map((f) => (
+        <label
+          key={f.key}
+          style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11 }}
+        >
+          <span>{f.label}</span>
+          <input
+            type='number'
+            className='text-input mono'
+            style={{ width: 92 }}
+            step={f.step}
+            min={f.min}
+            max={f.max}
+            value={cur[f.key] ?? ''}
+            placeholder='既定'
+            onChange={(e) => setKey(f.key, e.target.value)}
+          />
+        </label>
+      ))}
+    </div>
+  );
+}
 
 export function SettingsModal({
   open,
@@ -700,6 +760,32 @@ export function SettingsModal({
                         setEditingProfile({ ...editingProfile, system_prompt: e.target.value })
                       }
                       placeholder="例: あなたは作業支援エージェントです。提供されたツールは実際に使える前提で作業してください…"
+                    />
+                  </div>
+
+                  <div className='field-group' style={{ gridColumn: '1 / -1' }}>
+                    <span className='field-label'>
+                      <span>サンプリング上書き（会話用）</span>
+                      <span>ツールをまだ使っていない会話・創作ステップ用。空欄の項目は全体設定／サーバー既定に従います</span>
+                    </span>
+                    <SamplingFields
+                      value={editingProfile.sampling_chat ?? null}
+                      onChange={(v) =>
+                        setEditingProfile({ ...editingProfile, sampling_chat: v })
+                      }
+                    />
+                  </div>
+
+                  <div className='field-group' style={{ gridColumn: '1 / -1' }}>
+                    <span className='field-label'>
+                      <span>サンプリング上書き（エージェント用）</span>
+                      <span>ツール実行後の作業ステップ・検収・回復再生成用（安定側）。空欄の項目は全体設定／サーバー既定に従います</span>
+                    </span>
+                    <SamplingFields
+                      value={editingProfile.sampling_agent ?? null}
+                      onChange={(v) =>
+                        setEditingProfile({ ...editingProfile, sampling_agent: v })
+                      }
                     />
                   </div>
 

@@ -154,6 +154,11 @@ class LlamaServerClient:
         tools: list[dict[str, Any]] | None,
         slot_id: int,
         temperature: float = 0.0,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
+        presence_penalty: float | None = None,
+        frequency_penalty: float | None = None,
         max_tokens: int = 2048,
         enable_thinking: bool = False,
         parallel_tool_calls: bool = True,
@@ -173,6 +178,17 @@ class LlamaServerClient:
             "cache_prompt": cache_prompt,
             "chat_template_kwargs": {"enable_thinking": enable_thinking},
         }
+        # サンプリングの追加項目は、指定された（None でない）ものだけを送る。
+        # 送らなければ llama-server 側の既定が使われる（従来の挙動）。
+        for _key, _value in (
+            ("top_p", top_p),
+            ("top_k", top_k),
+            ("repeat_penalty", repeat_penalty),
+            ("presence_penalty", presence_penalty),
+            ("frequency_penalty", frequency_penalty),
+        ):
+            if _value is not None:
+                payload[_key] = _value
         if memt_read is not None:
             payload["memt_read"] = memt_read
         if tools:
