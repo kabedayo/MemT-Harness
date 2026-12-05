@@ -17,12 +17,15 @@ def build_launch_args(cfg: ServerLaunchConfig) -> list[str]:
 
     if cfg.model_path.strip():
         args.extend(["-m", str(Path(cfg.model_path.strip()).expanduser())])
+    # MemT 系の引数はサイドカー（--memt）がある場合だけ付ける。
+    # サイドカー未設定の素の llama-server は --memt-state-file 等を知らず
+    # "invalid argument" で起動失敗するため、state_file の既定値が残っていても付けない。
     if cfg.memt_path.strip():
         args.extend(["--memt", str(Path(cfg.memt_path.strip()).expanduser())])
-    if cfg.state_file.strip():
-        args.extend(["--memt-state-file", str(Path(cfg.state_file.strip()).expanduser())])
-    if cfg.ledger_file.strip():
-        args.extend(["--memt-ledger-file", str(Path(cfg.ledger_file.strip()).expanduser())])
+        if cfg.state_file.strip():
+            args.extend(["--memt-state-file", str(Path(cfg.state_file.strip()).expanduser())])
+        if cfg.ledger_file.strip():
+            args.extend(["--memt-ledger-file", str(Path(cfg.ledger_file.strip()).expanduser())])
     if cfg.mmproj_path.strip():
         args.extend(["--mmproj", str(Path(cfg.mmproj_path.strip()).expanduser())])
 
@@ -142,7 +145,7 @@ class ManagedServerManager:
             if not mm_p.exists():
                 raise ValueError(f"mmproj ファイルが見つかりません: {mm_p}")
 
-        if cfg.state_file.strip():
+        if cfg.memt_path.strip() and cfg.state_file.strip():
             Path(cfg.state_file.strip()).expanduser().parent.mkdir(parents=True, exist_ok=True)
 
         async with self._lock:

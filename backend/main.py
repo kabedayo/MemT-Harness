@@ -121,6 +121,9 @@ def create_app(
                 "is_active": memory_registry.active_map().get(slot.profile_id) == slot.id,
                 "compatible": slot.profile_id == cfg_mgr.config.active_profile_id,
                 "profile_name": profile.name if profile else slot.profile_id,
+                # 記憶スロットは MemT 専用機能。対象プロファイルにサイドカーが
+                # 無ければ UI 側で切替をグレーアウトするために使う。
+                "memt_available": bool(profile and profile.launch.memt_path.strip()),
             }
         )
         return data
@@ -145,6 +148,20 @@ def create_app(
 
     def get_client() -> LlamaServerClient:
         return LlamaServerClient(cfg_mgr.config.llama_server_url)
+
+    MEMT_DISABLED_MESSAGE = (
+        "MemT が無効なため使えません（接続中のサーバーで MemT が有効になっていません）"
+    )
+
+    async def memt_unavailable() -> bool:
+        """接続中サーバーで MemT だけが無効な状態かどうか。
+
+        サーバー未接続のときは False を返し、従来どおり下流の接続エラーにする。
+        接続できていて MemT が無効な場合のみ True（台帳・永続化を意図的な
+        無効応答に切り替えるため）。
+        """
+        st = await get_client().get_status()
+        return st.connected and not st.memt_enabled
 
     def list_preview_html_files() -> list[str]:
         root = Path(cfg_mgr.config.workspace_dir).expanduser().resolve()
@@ -488,6 +505,22 @@ def create_app(
             raise HTTPException(status_code=404, detail="記憶スロットが見つかりません")
         if slot.trashed:
             raise HTTPException(status_code=400, detail="ゴミ箱にある記憶はアクティブにできません")
+        # 記憶スロットは MemT 専用機能。対象プロファイルに MemT サイドカーが
+        # 無い場合は、状態ファイル引数で素のサーバーを落とさないよう、
+        # プロファイル切替やサーバー再起動の前に有効化自体をブロックする。
+        target_profile = next(
+            (p for p in cfg_mgr.config.model_profiles if p.id == slot.profile_id), None
+        )
+        if target_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"モデルプロファイルが見つかりません: {slot.profile_id}",
+            )
+        if not target_profile.launch.memt_path.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="このプロファイルには MemT サイドカーが設定されていないため、記憶スロットは使えません",
+            )
         restart_server = body.restart_server if body else True
 
         # 対象モデルが違う場合はプロファイルも一緒に切り替える
@@ -665,6 +698,16 @@ def create_app(
 
     @app.get("/api/ledger")
     async def api_get_ledger() -> dict[str, Any]:
+        if await memt_unavailable():
+            # MemT 無効時はサーバー側 404 の生文でなく、意図的な無効応答を返す
+            return {
+                "enabled": False,
+                "memt_enabled": False,
+                "items": [],
+                "pending_count": 0,
+                "done_count": 0,
+                "message": MEMT_DISABLED_MESSAGE,
+            }
         try:
             return await get_client().get_ledger()
         except Exception as exc:
@@ -672,6 +715,8 @@ def create_app(
 
     @app.post("/api/ledger")
     async def api_post_ledger(body: LedgerActionRequest) -> dict[str, Any]:
+        if await memt_unavailable():
+            raise HTTPException(status_code=400, detail=MEMT_DISABLED_MESSAGE)
         payload: dict[str, Any] = {"action": body.action}
         if body.text is not None:
             payload["text"] = body.text
@@ -686,6 +731,8 @@ def create_app(
 
     @app.delete("/api/ledger")
     async def api_delete_ledger() -> dict[str, Any]:
+        if await memt_unavailable():
+            raise HTTPException(status_code=400, detail=MEMT_DISABLED_MESSAGE)
         try:
             return await get_client().clear_ledger()
         except Exception as exc:
@@ -693,6 +740,8 @@ def create_app(
 
     @app.post("/api/persist")
     async def api_post_persist(body: PersistRequest) -> dict[str, Any]:
+        if await memt_unavailable():
+            raise HTTPException(status_code=400, detail=MEMT_DISABLED_MESSAGE)
         try:
             return await get_client().set_persist(body.enabled)
         except Exception as exc:

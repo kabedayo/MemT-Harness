@@ -116,6 +116,7 @@ export function Sidebar({
 
   const ledger = server?.ledger;
   const items = ledger?.items ?? [];
+  const memtDisabled = server != null && !server.memt_enabled;
 
   if (collapsed) {
     return (
@@ -259,7 +260,7 @@ export function Sidebar({
               >
                 いまの記憶: <strong>{active ? active.name : "（未選択）"}</strong>
                 {active && (
-                  <span style={{ color: "var(--muted)", marginLeft: 6 }}>
+                  <span style={{ color: "var(--muted-fg)", marginLeft: 6 }}>
                     {active.profile_name} / {formatSize(active.size_bytes)}
                   </span>
                 )}
@@ -275,12 +276,13 @@ export function Sidebar({
               }
               return [...groups.entries()].map(([groupName, slots]) => (
                 <div key={groupName}>
-                  <div style={{ fontSize: 11, color: "var(--muted)", margin: "4px 0 2px" }}>
+                  <div style={{ fontSize: 11, color: "var(--muted-fg)", margin: "4px 0 2px" }}>
                     {groupName}
                   </div>
                   {slots.map((m) => {
                     const isActive = m.id === activeMemoryId;
                     const incompatible = !m.compatible;
+                    const memtUnavailable = m.memt_available === false;
                     return (
                       <div
                         key={m.id}
@@ -291,19 +293,24 @@ export function Sidebar({
                           padding: "4px 6px",
                           borderRadius: 6,
                           background: isActive ? "var(--surface-2, rgba(127,127,127,0.12))" : "transparent",
-                          opacity: incompatible && !isActive ? 0.55 : 1,
+                          opacity: (incompatible || memtUnavailable) && !isActive ? 0.55 : 1,
                         }}
                         title={
-                          incompatible
-                            ? `対象モデル: ${m.profile_name}（現在は ${config?.model_profiles.find((p) => p.id === config?.active_profile_id)?.name ?? "別モデル"} を使用中。切替でモデルも切り替わります）`
-                            : m.folder
+                          memtUnavailable
+                            ? "このプロファイルには MemT サイドカーが無いため、記憶スロットは使えません"
+                            : incompatible
+                              ? `対象モデル: ${m.profile_name}（現在は ${config?.model_profiles.find((p) => p.id === config?.active_profile_id)?.name ?? "別モデル"} を使用中。切替でモデルも切り替わります）`
+                              : m.folder
                         }
                       >
                         <span style={{ flex: 1, fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {m.name}
                           {isActive && <span style={{ color: "var(--accent)", marginLeft: 4 }}>●使用中</span>}
                           {incompatible && !isActive && (
-                            <span style={{ color: "var(--muted)", marginLeft: 4 }}>対象モデル: {m.profile_name}</span>
+                            <span style={{ color: "var(--muted-fg)", marginLeft: 4 }}>対象モデル: {m.profile_name}</span>
+                          )}
+                          {memtUnavailable && !isActive && (
+                            <span style={{ color: "var(--muted-fg)", marginLeft: 4 }}>MemTなし</span>
                           )}
                         </span>
                         {!isActive && (
@@ -311,7 +318,12 @@ export function Sidebar({
                             type="button"
                             className="btn"
                             style={{ padding: "2px 8px", fontSize: 11 }}
-                            disabled={busy || memoryBusy}
+                            disabled={busy || memoryBusy || memtUnavailable}
+                            title={
+                              memtUnavailable
+                                ? "このプロファイルには MemT サイドカーが無いため、記憶スロットは使えません"
+                                : undefined
+                            }
                             onClick={() => onActivateMemory(m)}
                           >
                             切替
@@ -346,7 +358,7 @@ export function Sidebar({
           </button>
           {memories.some((m) => m.trashed) && (
             <div style={{ marginTop: 8 }}>
-              <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 2 }}>ゴミ箱</div>
+              <div style={{ fontSize: 11, color: "var(--muted-fg)", marginBottom: 2 }}>ゴミ箱</div>
               {memories
                 .filter((m) => m.trashed)
                 .map((m) => (
@@ -469,7 +481,7 @@ export function Sidebar({
                 : "無効"}
             </span>
           </div>
-          <div className="ledger-box">
+          <div className="ledger-box" style={memtDisabled ? { opacity: 0.55 } : undefined}>
             <form
               className="input-row"
               onSubmit={async (e) => {
@@ -500,7 +512,9 @@ export function Sidebar({
             <div className="ledger-list">
               {items.length === 0 ? (
                 <div style={{ fontSize: 11.5, color: "var(--muted-fg)", padding: "6px 4px" }}>
-                  登録項目なし（会話でリストを伝えるか上から追加）
+                  {memtDisabled
+                    ? "MemT が無効なため台帳は使えません"
+                    : "登録項目なし（会話でリストを伝えるか上から追加）"}
                 </div>
               ) : (
                 items.map((it) => {

@@ -82,6 +82,7 @@ export interface MemorySlot {
   is_active: boolean;
   compatible: boolean;
   profile_name: string;
+  memt_available?: boolean;
 }
 
 export interface MemoriesResponse {
