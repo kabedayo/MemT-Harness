@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -303,6 +304,12 @@ def _parse_error_tool_result(
 # 揃わない限り合格にしない。空・単色などの NG 判定は、「未達」の明記がない限り
 # 報告で済ませず修正へ差し戻す（空の Blender スクリプトが「完走」扱いに
 # なった失敗ケースへの対策）。
+# 依頼に参照画像が添付されていた場合は、再現度でも機械的に強制する: 添付画像を
+# ワークスペース内の .harness_refs/ へ実体化し、検収では参照画像も view_image で
+# 見たうえで「要素の有無」ではなく「参照との見比べによる再現度（構図・質感・
+# 要素の作り込み）」で判定させる。球体・箱などの代用表現で参照の質感に届いて
+# いないものを要素チェックだけで OK とした失敗ケースへの対策（参照写真の楓並木を
+# 球体樹冠のローポリで「再現した」と報告した事例）。
 # ステップ上限で本体が終了したターンも、成果物があれば検収へ移行する
 # （上限で切れたターンが未検収のまま終わる穴への対策。Q5 実走で、成果物が
 # 成立していたのに検収が skipped になった事例）。検収側のステップ消費は
@@ -402,6 +409,52 @@ def collect_artifacts(
     return [{"path": p, "kind": k} for p, k in sorted(seen.items())]
 
 
+_REFERENCE_DIR_NAME = ".harness_refs"
+_REFERENCE_MIME_SUFFIXES = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def materialize_reference_images(
+    images: list[str] | None, workspace_dir: str
+) -> list[str]:
+    """依頼に添付された画像（data URI）をワークスペース内へ実体化する。
+
+    検収で参照画像も view_image に渡せるよう、ファイルとして置く。置き場所は
+    .harness_refs/（ドット始まり）で、スナップショット差分・ワークスペース
+    ツリー走査の対象外になるため成果物と誤認されない。実体化に失敗した
+    添付はスキップし、ターン自体は止めない。返り値はワークスペース相対パス。
+    """
+    if not images:
+        return []
+    root = Path(workspace_dir).expanduser().resolve()
+    ref_dir = root / _REFERENCE_DIR_NAME
+    written: list[str] = []
+    for idx, item in enumerate(images, start=1):
+        try:
+            if not isinstance(item, str) or not item.startswith("data:"):
+                continue
+            header, _, payload = item.partition(",")
+            if not payload:
+                continue
+            mime = header[5:].split(";")[0].strip().lower()
+            suffix = _REFERENCE_MIME_SUFFIXES.get(mime, ".png")
+            raw = base64.b64decode(payload)
+            if not raw:
+                continue
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            name = f"reference_{idx}{suffix}"
+            (ref_dir / name).write_bytes(raw)
+            written.append(f"{_REFERENCE_DIR_NAME}/{name}")
+        except Exception:
+            continue
+    return written
+
+
 _VERIFICATION_KIND_GUIDANCE = {
     "image": "view_image で実際に画像を見て、依頼どおりの内容になっているか確認する（最終報告に画像ごとの判定を【画像検収】ファイル名: OK/NG の形式で書くこと。実物を見ていない・判定が無い画像があると検収は完了しない）",
     "code": "実行・構文チェック（例: python -m py_compile）・可能ならテストで動作を確認する",
@@ -416,6 +469,7 @@ def build_verification_instruction(
     round_no: int,
     max_rounds: int,
     is_recheck: bool,
+    reference_images: list[str] | None = None,
 ) -> str:
     """検収ステップでモデルへ差し込む指示文を組み立てる。"""
     if max_rounds and max_rounds > 0:
@@ -447,6 +501,15 @@ def build_verification_instruction(
         lines.append("【画像検収】ファイル名: OK（依頼どおり描けている）")
         lines.append("【画像検収】ファイル名: NG（理由。例: 単色の空画像だった）")
         lines.append("単色・空・エラー画像・依頼と違う内容は NG です。NG の画像は報告で済ませず、原因を直して再生成し、直した画像を改めて view_image で確認してください。どうしても直せない場合のみ、最終報告にその画像の「未達」を明記してください。")
+    if image_paths and reference_images:
+        lines.append("")
+        lines.append("■ 参照画像との照合（必須・再現度で判定）")
+        lines.append("参照画像: " + "、".join(reference_images))
+        lines.append("この依頼には参照画像が添付されています。各参照画像も view_image で実際に見て、成果物の画像と見比べてください。参照画像を見ていない検収は完了しません。")
+        lines.append("判定基準は「要素の名前が揃っているか」ではなく「参照の再現度」です。構図・質感・要素の作り込み（密度・形状・素材感・奥行き）を照合してください。")
+        lines.append("球体・箱・平坦な色面などの代用表現でごまかし、参照の質感や作り込みに届いていない場合は NG です。要素が「ある」ことだけを理由に OK にしないでください（例: 写真の楓の樹冠をファセット球で代用したものは、木が描けていても再現にはなっていません）。")
+        lines.append("NG の場合は、判定行の理由に「どの要素が・参照と比べてどう不足しているか・どう作り込むべきか」の具体的な修正指示を書き、可能な範囲で自分で直して再生成し、直した画像を参照と改めて見比べてください。どうしても届かない場合のみ、最終報告に「未達」を明記してください。")
+        lines.append("OK と判定する場合は、判定行に参照と見比べて何が再現できているか（構図・質感・作り込み）を具体的に書いてください。")
     if any(art["kind"] == "code" for art in artifacts):
         lines.append("画像を生成するスクリプト（Blender のレンダリング等）が成果物にある場合は、スクリプトを読み直すだけでなく、実際に実行して生成された画像も view_image で確認してください（生成された画像も上記の実物確認の対象です）。")
     lines.append("")
@@ -499,12 +562,15 @@ def check_image_verification(
     viewed_images: set[str],
     reply_text: str,
     workspace_dir: str,
+    reference_images: list[str] | None = None,
 ) -> dict[str, list[str]]:
     """画像成果物の実物確認状況を機械判定する。
 
     required: 検収対象の画像 / unviewed: この検収周回で view_image が
     成功していない / unjudged: 最終報告に構造化判定が無い /
-    failed: NG（単色・空など）と判定された。
+    failed: NG（単色・空など）と判定された /
+    unviewed_refs: 参照画像があるのに、この検収周回で view_image が
+    成功していない参照画像（参照照合が前提の検収では合格にしない）。
     """
     required = [a["path"] for a in artifacts if a["kind"] == "image"]
     judgments = parse_image_judgments(reply_text)
@@ -519,11 +585,17 @@ def check_image_verification(
             unjudged.append(path)
         elif verdict == "NG":
             failed.append(path)
+    unviewed_refs: list[str] = []
+    if required and reference_images:
+        for ref in reference_images:
+            if _canonical_workspace_path(ref, workspace_dir) not in viewed_images:
+                unviewed_refs.append(ref)
     return {
         "required": required,
         "unviewed": unviewed,
         "unjudged": unjudged,
         "failed": failed,
+        "unviewed_refs": unviewed_refs,
     }
 
 
@@ -544,6 +616,15 @@ def build_image_check_notice(check: dict[str, list[str]]) -> str:
         lines.append("判定は画像ごとに1行ずつ、次の形式で書いてください:")
         lines.append("【画像検収】ファイル名: OK（依頼どおり描けている）")
         lines.append("【画像検収】ファイル名: NG（理由）")
+    if check.get("unviewed_refs"):
+        lines.append("")
+        lines.append("■ まだ view_image で見ていない参照画像")
+        lines.extend(f"- {p}" for p in check["unviewed_refs"])
+        lines.append(
+            "参照画像を実際に見て、成果物の画像と見比べてから判定してください。"
+            "判定は要素の有無ではなく再現度（構図・質感・要素の作り込み）で行い、"
+            "代用表現で参照の質感に届いていなければ NG としてください。"
+        )
     if check["failed"]:
         lines.append("")
         lines.append("■ NG（不合格）と判定された画像")
@@ -713,6 +794,12 @@ class AgentRunner:
             }
             return
 
+        # 依頼に添付された参照画像は、検収で view_image に渡せるよう
+        # ワークスペース内（.harness_refs/）へ実体化しておく。
+        reference_image_paths = materialize_reference_images(
+            images, self.config.workspace_dir
+        )
+
         ledger = status.ledger if isinstance(status.ledger, dict) else {}
         if ledger:
             yield {"type": "ledger_update", "ledger": ledger}
@@ -825,6 +912,7 @@ class AgentRunner:
                                         round_no=1,
                                         max_rounds=self.config.verify_max_rounds,
                                         is_recheck=False,
+                                        reference_images=reference_image_paths,
                                     )
                                 ),
                             }
@@ -1080,6 +1168,7 @@ class AgentRunner:
                                     round_no=1,
                                     max_rounds=self.config.verify_max_rounds,
                                     is_recheck=False,
+                                    reference_images=reference_image_paths,
                                 ),
                             }
                         )
@@ -1124,6 +1213,7 @@ class AgentRunner:
                                         round_no=verify_rounds_used,
                                         max_rounds=limit,
                                         is_recheck=True,
+                                        reference_images=reference_image_paths,
                                     ),
                                 }
                             )
@@ -1165,10 +1255,12 @@ class AgentRunner:
                         viewed_images=verify_viewed_images,
                         reply_text=reply_text,
                         workspace_dir=self.config.workspace_dir,
+                        reference_images=reference_image_paths,
                     )
                     if img_check["required"] and (
                         img_check["unviewed"]
                         or img_check["unjudged"]
+                        or img_check["unviewed_refs"]
                         or (img_check["failed"] and "未達" not in reply_text)
                     ):
                         messages.append({"role": "assistant", "content": reply_text})
@@ -1189,6 +1281,7 @@ class AgentRunner:
                             "unviewed": img_check["unviewed"],
                             "unjudged": img_check["unjudged"],
                             "failed": img_check["failed"],
+                            "unviewed_refs": img_check["unviewed_refs"],
                         }
                         continue
 

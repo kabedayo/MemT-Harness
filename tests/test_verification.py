@@ -15,6 +15,7 @@ from backend.agent import (
     classify_artifact_kind,
     collect_artifacts,
     diff_workspace_snapshots,
+    materialize_reference_images,
     parse_image_judgments,
     snapshot_workspace,
 )
@@ -721,3 +722,221 @@ async def test_verification_image_check_required_when_step_cap_hit(
     assert complete["verification"]["status"] == "passed"
     assert complete["verification"]["cap_reached"] is True
     assert "ステップ上限" in complete["final_reply"]
+
+
+# --- 参照画像との照合（再現度で判定） ---------------------------------------
+# 依頼に参照画像が添付されていた場合、検収は参照も view_image で見たうえで
+# 「要素の有無」ではなく「再現度（構図・質感・作り込み）」で判定する。
+# 代用表現（球体樹冠など）で参照に届いていないものを OK にしない。
+
+_TINY_PNG_DATA_URI = f"data:image/png;base64,{_TINY_PNG_B64}"
+_REF_PATH = ".harness_refs/reference_1.png"
+
+
+def test_materialize_reference_images_writes_files(tmp_path: Path) -> None:
+    refs = materialize_reference_images([_TINY_PNG_DATA_URI], str(tmp_path))
+    assert refs == [_REF_PATH]
+    written = tmp_path / ".harness_refs" / "reference_1.png"
+    assert written.exists() and written.stat().st_size > 0
+
+    # data URI でない添付や空入力はスキップし、例外にしない
+    assert materialize_reference_images(["not-a-data-uri", ""], str(tmp_path)) == []
+    assert materialize_reference_images(None, str(tmp_path)) == []
+    assert materialize_reference_images([], str(tmp_path)) == []
+
+    # 実体化した参照はスナップショット差分（成果物検出）に現れない
+    snap = snapshot_workspace(str(tmp_path))
+    assert not any("harness_refs" in rel for rel in snap)
+
+
+def test_verification_instruction_includes_reference_fidelity_section() -> None:
+    artifacts = [{"path": "render.png", "kind": "image"}]
+    text = build_verification_instruction(
+        user_text="この景色を再現して",
+        artifacts=artifacts,
+        round_no=1,
+        max_rounds=2,
+        is_recheck=False,
+        reference_images=[_REF_PATH],
+    )
+    assert "参照画像との照合" in text
+    assert _REF_PATH in text
+    assert "再現度" in text
+    assert "代用表現" in text
+    # NG 時は具体的な修正指示まで書かせる
+    assert "修正指示" in text
+
+    # 参照が無い場合は従来どおり（照合セクションは付かない）
+    plain = build_verification_instruction(
+        user_text="画像を作って",
+        artifacts=artifacts,
+        round_no=1,
+        max_rounds=2,
+        is_recheck=False,
+    )
+    assert "参照画像との照合" not in plain
+
+
+def test_check_image_verification_tracks_unviewed_refs() -> None:
+    artifacts = [{"path": "render.png", "kind": "image"}]
+    check = check_image_verification(
+        artifacts=artifacts,
+        viewed_images={"render.png"},
+        reply_text="【画像検収】render.png: OK（描けています）",
+        workspace_dir="/ws",
+        reference_images=[_REF_PATH],
+    )
+    assert check["unviewed"] == []
+    assert check["unjudged"] == []
+    assert check["unviewed_refs"] == [_REF_PATH]
+
+    check = check_image_verification(
+        artifacts=artifacts,
+        viewed_images={"render.png", _REF_PATH},
+        reply_text="【画像検収】render.png: OK（参照と見比べて再現できています）",
+        workspace_dir="/ws",
+        reference_images=[_REF_PATH],
+    )
+    assert check["unviewed_refs"] == []
+
+    # 画像成果物が無いターンでは参照の未確認は問わない
+    check = check_image_verification(
+        artifacts=[{"path": "notes.md", "kind": "text"}],
+        viewed_images=set(),
+        reply_text="",
+        workspace_dir="/ws",
+        reference_images=[_REF_PATH],
+    )
+    assert check["unviewed_refs"] == []
+
+
+def test_image_check_notice_lists_unviewed_refs() -> None:
+    notice = build_image_check_notice(
+        {
+            "required": ["r.png"],
+            "unviewed": [],
+            "unjudged": [],
+            "failed": [],
+            "unviewed_refs": [_REF_PATH],
+        }
+    )
+    assert _REF_PATH in notice
+    assert "参照画像" in notice
+    assert "再現度" in notice
+
+
+@pytest.mark.asyncio
+async def test_verification_reference_placeholder_ng_goes_to_fix_round(
+    tmp_path: Path,
+) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "render.png を生成しました。"),
+            # 検収: 成果物だけ見て OK と報告 → 参照を見ていないため差し戻される
+            ("tool", "view_image", {"path": "render.png"}),
+            ("text", "【画像検収】render.png: OK（道と木と落ち葉があります）。"),
+            # 差し戻し後: 参照と見比べ、代用表現で再現になっていないと NG 判定
+            ("tool", "view_image", {"path": _REF_PATH}),
+            ("tool", "view_image", {"path": "render.png"}),
+            (
+                "text",
+                "【画像検収】render.png: NG（樹冠がファセット球の代用表現で、"
+                "参照写真の楓の質感・密度に届いていない。修正指示: 樹冠は葉の"
+                "集合として作り込み、道の上に覆い被さる構図にする）",
+            ),
+            # NG を受けて作り直す（修正 → 再検収ラウンドへ）
+            ("tool", "write_file", {"path": "scene.py", "content": "# 作り込んだシーン\n"}),
+            ("text", "樹冠と構図を作り直しました。"),
+            # 再検収: 参照と見比べて OK
+            ("tool", "view_image", {"path": _REF_PATH}),
+            ("tool", "view_image", {"path": "render.png"}),
+            (
+                "text",
+                "【画像検収】render.png: OK（参照と見比べ、構図と樹冠の作り込みが"
+                "再現できています）。検収結果: 問題ありません。",
+            ),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [
+        ev
+        async for ev in runner.run_turn(
+            user_text="この景色をblenderで再現してみてほしい",
+            images=[_TINY_PNG_DATA_URI],
+        )
+    ]
+
+    # 参照画像がワークスペース内へ実体化され、成果物には含まれない
+    assert (tmp_path / ".harness_refs" / "reference_1.png").exists()
+    started = [e for e in events if e["type"] == "verification" and e["status"] == "started"]
+    assert started, events
+    assert _REF_PATH not in [a["path"] for a in started[0]["artifacts"]]
+
+    # 検収指示に参照照合セクションと参照パスが入っている
+    instructions = _verification_instructions(client)
+    assert len(instructions) == 2
+    assert "参照画像との照合" in instructions[0]
+    assert _REF_PATH in instructions[0]
+
+    # 差し戻しは2回: 1回目は参照未確認、2回目は NG（再現度不足）
+    blocked = _image_check_events(events)
+    assert len(blocked) == 2
+    assert blocked[0]["unviewed_refs"] == [_REF_PATH]
+    assert blocked[0]["unviewed"] == []
+    assert blocked[1]["failed"] == ["render.png"]
+    notices = _image_check_notices(client)
+    assert any("参照画像" in n for n in notices)
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["rounds"] == 2
+    assert complete["verification"]["status"] == "fixed"
+
+
+@pytest.mark.asyncio
+async def test_verification_reference_viewed_and_ok_passes(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "render.png を生成しました。"),
+            # 検収: 参照と成果物の両方を見て、再現度で OK 判定 → そのまま合格
+            ("tool", "view_image", {"path": _REF_PATH}),
+            ("tool", "view_image", {"path": "render.png"}),
+            (
+                "text",
+                "【画像検収】render.png: OK（参照と見比べ、構図・質感・作り込みが"
+                "再現できています）。検収結果: 問題ありません。",
+            ),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [
+        ev
+        async for ev in runner.run_turn(
+            user_text="この景色を再現して", images=[_TINY_PNG_DATA_URI]
+        )
+    ]
+
+    assert _image_check_events(events) == []
+    assert _turn_complete(events)["verification"]["status"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_verification_without_reference_has_no_fidelity_section(
+    tmp_path: Path,
+) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "render.png を生成しました。"),
+            ("tool", "view_image", {"path": "render.png"}),
+            ("text", "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="render.png を作って")]
+
+    instructions = _verification_instructions(client)
+    assert len(instructions) == 1
+    assert "参照画像との照合" not in instructions[0]
+    assert _turn_complete(events)["verification"]["status"] == "passed"
