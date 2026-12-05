@@ -77,6 +77,7 @@ def build_system_prompt(
         "画像ファイル（レンダリング結果・生成画像・スクリーンショット等）を生成または受け取ったら、その内容をユーザーへ報告する前に、必ず view_image で実際に画像を確認してください。",
         "view_image で確認していない要素については「できている」「含まれている」と報告せず、未確認であることを明示してください。スクリプトやコードの意図と、実際の画像の内容は別物として扱ってください。",
         "大きなファイル（目安5,000字超）を書くときは、1回の write_file で全文を送らないでください。まず先頭部分を通常の write_file で作成し、残りを append=true で数回に分けて追記してください。1回のツールコールが長すぎると JSON が壊れて失敗します。",
+        "成果物（ファイルの作成・変更、コマンド実行による生成物など）がある作業では、最終報告の前に自動で検収ステップが入ります。検収では元の依頼と成果物を突き合わせ、不一致があれば報告前に直し、直しきれない点は「未達」として正直に報告してください。",
         "ツール不要な質問・会話・約束事の共有には、ツールを呼ばずに簡潔かつ丁寧に回答してください。",
         "過去の記憶（ユーザーの好み・約束事・前提）がある場合は自然に反映してください。",
     ]
@@ -192,6 +193,147 @@ def _parse_error_tool_result(tool_name: str, parse_err: str, raw_args: str) -> T
         summary=parse_err,
         model_output=f"ERROR: {parse_err}{guidance}",
     )
+
+
+# --- 検収ループ ---------------------------------------------------------------
+# 成果物が生まれたターンでは、最終報告の前に「元の依頼と成果物の突き合わせ」を
+# 強制する。モデルは検収指示を受け、成果物を種類別に検証する
+# （画像→view_image / コード→実行・構文チェック / 文章・その他→read_file で再読）。
+# 不一致を直したら再検収する。周回上限は config.verify_max_rounds（0 = 無制限）で、
+# 上限後も修正が続く場合は未検収の可能性を最終報告へ正直に注記する。
+# 既存の view_image ルール（生成画像は見てから報告）は、この検収の中で適用される。
+
+ARTIFACT_MUTATION_TOOLS = ("write_file", "edit_file")
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+CODE_SUFFIXES = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".html", ".htm", ".css", ".scss",
+    ".json", ".sh", ".bash", ".c", ".h", ".cpp", ".hpp", ".rs", ".go",
+    ".java", ".rb", ".php", ".pl", ".lua", ".sql", ".yaml", ".yml", ".toml",
+}
+
+_SNAPSHOT_MAX_ENTRIES = 600
+_SNAPSHOT_MAX_DEPTH = 4
+
+
+def classify_artifact_kind(path: str) -> str:
+    """成果物パスから検証種別（image / code / text）を判定する。"""
+    suffix = Path(path).suffix.lower()
+    if suffix in IMAGE_SUFFIXES:
+        return "image"
+    if suffix in CODE_SUFFIXES:
+        return "code"
+    return "text"
+
+
+def snapshot_workspace(workspace_dir: str) -> dict[str, tuple[int, int]]:
+    """ワークスペース内ファイルの (mtime_ns, size) スナップショットを取る。
+
+    run_shell 等で生成された成果物をターン前後の差分で検出するために使う。
+    走査には上限を設け、隠し要素や依存ツリー等の巨大ディレクトリは対象外にする。
+    """
+    root = Path(workspace_dir).expanduser().resolve()
+    result: dict[str, tuple[int, int]] = {}
+    if not root.exists() or not root.is_dir():
+        return result
+
+    def _walk(cur: Path, depth: int) -> None:
+        if len(result) >= _SNAPSHOT_MAX_ENTRIES or depth > _SNAPSHOT_MAX_DEPTH:
+            return
+        try:
+            children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for child in children:
+            if len(result) >= _SNAPSHOT_MAX_ENTRIES:
+                return
+            if child.name.startswith("."):
+                continue
+            if child.is_dir():
+                if child.name in IGNORED_TREE_DIRS:
+                    continue
+                _walk(child, depth + 1)
+            elif child.is_file():
+                try:
+                    st = child.stat()
+                    rel = str(child.relative_to(root))
+                except (OSError, ValueError):
+                    continue
+                result[rel] = (st.st_mtime_ns, st.st_size)
+
+    _walk(root, 1)
+    return result
+
+
+def diff_workspace_snapshots(
+    before: dict[str, tuple[int, int]],
+    after: dict[str, tuple[int, int]],
+) -> list[str]:
+    """ターン中に新規作成・変更されたファイルの相対パス一覧を返す。"""
+    return sorted(rel for rel, sig in after.items() if before.get(rel) != sig)
+
+
+def collect_artifacts(
+    tool_results: list[ToolResult],
+    snapshot_changed: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """検収対象の成果物一覧（パスと種別）を集める。
+
+    write_file / edit_file の成功結果を正とし、スナップショット差分で見つかった
+    変更ファイル（run_shell による生成物など）を補う。
+    """
+    seen: dict[str, str] = {}
+    for tr in tool_results:
+        if tr.ok and tr.name in ARTIFACT_MUTATION_TOOLS and tr.path:
+            seen[tr.path] = classify_artifact_kind(tr.path)
+    for rel in snapshot_changed or []:
+        if rel not in seen:
+            seen[rel] = classify_artifact_kind(rel)
+    return [{"path": p, "kind": k} for p, k in sorted(seen.items())]
+
+
+_VERIFICATION_KIND_GUIDANCE = {
+    "image": "view_image で実際に画像を見て、依頼どおりの内容になっているか確認する",
+    "code": "実行・構文チェック（例: python -m py_compile）・可能ならテストで動作を確認する",
+    "text": "read_file で読み直し、依頼の要件（個数・名前・条件など）と食い違いがないか照合する",
+}
+
+
+def build_verification_instruction(
+    *,
+    user_text: str,
+    artifacts: list[dict[str, str]],
+    round_no: int,
+    max_rounds: int,
+    is_recheck: bool,
+) -> str:
+    """検収ステップでモデルへ差し込む指示文を組み立てる。"""
+    if max_rounds and max_rounds > 0:
+        round_label = f"検収 {round_no}/{max_rounds} 周目"
+    else:
+        round_label = f"検収 {round_no} 周目（周回上限なし）"
+    lines = [
+        f"【システム通知: {round_label}】最終報告の前に、成果物の検収を行ってください。",
+    ]
+    if is_recheck:
+        lines.append(
+            "前回の検収で修正が行われました。修正後の成果物を、改めて元の依頼と突き合わせて再検収してください。"
+        )
+    lines.append("")
+    lines.append("■ 元の依頼")
+    lines.append(user_text.strip() or "（依頼文なし）")
+    lines.append("")
+    lines.append("■ 検収対象の成果物と確認方法")
+    for art in artifacts:
+        guidance = _VERIFICATION_KIND_GUIDANCE.get(art["kind"], _VERIFICATION_KIND_GUIDANCE["text"])
+        lines.append(f"- {art['path']}（{art['kind']}）: {guidance}")
+    lines.append("上記以外にも、この作業で run_shell 等により生成・変更された成果物があれば同様に確認してください。")
+    lines.append("")
+    lines.append("■ 進め方")
+    lines.append("1. 成果物を上記の方法で実際に確認する（推測で済ませない）。")
+    lines.append("2. 依頼と食い違う点があれば、報告の前に自分で直し、直した箇所を再確認する。")
+    lines.append("3. 直しきれない点・確認できなかった点は、最終報告に「未達」として正直に書く（できたことにしない）。")
+    lines.append("4. 最終報告には検収結果（何を確認したか／何を直したか／未達があるか）を必ず含める。")
+    return "\n".join(lines)
 
 
 class AgentRunner:
@@ -366,6 +508,14 @@ class AgentRunner:
         total_prompt_ms = 0.0
         last_tps: float | None = None
         parse_retries = 0  # ツールコール JSON 破損の連続リトライ回数（成功でリセット）
+        # 検収ループの状態（成果物があるターンだけ最終報告の前に発動する）
+        workspace_snapshot_before = snapshot_workspace(self.config.workspace_dir)
+        verify_triggered = False
+        verify_rounds_used = 0
+        verify_mutations_in_round = 0
+        verify_any_fixes = False
+        verify_commit_boundary: int | None = None
+        verify_status = "skipped"  # skipped / passed / fixed / incomplete
 
         try:
             for step in range(1, self.config.max_steps + 1):
@@ -484,7 +634,107 @@ class AgentRunner:
                 parse_retries = 0
 
                 if not step_tool_calls:
-                    final_reply = step_content.strip()
+                    reply_text = step_content.strip()
+                    if not verify_triggered:
+                        # 初回の最終応答（ドラフト）。成果物が生まれたターンなら、
+                        # 報告を確定する前に検収ステップへ進む。成果物が無い
+                        # 雑談・質問応答ターンでは従来どおり即終了する。
+                        artifacts = collect_artifacts(
+                            tool_results,
+                            diff_workspace_snapshots(
+                                workspace_snapshot_before,
+                                snapshot_workspace(self.config.workspace_dir),
+                            ),
+                        )
+                        if not artifacts:
+                            final_reply = reply_text
+                            break
+                        verify_triggered = True
+                        verify_commit_boundary = len(tool_results)
+                        verify_rounds_used = 1
+                        verify_mutations_in_round = 0
+                        messages.append({"role": "assistant", "content": reply_text})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": build_verification_instruction(
+                                    user_text=user_text,
+                                    artifacts=artifacts,
+                                    round_no=1,
+                                    max_rounds=self.config.verify_max_rounds,
+                                    is_recheck=False,
+                                ),
+                            }
+                        )
+                        yield {
+                            "type": "phase",
+                            "phase": "verifying",
+                            "step": step,
+                            "detail": f"検収 1 周目: 成果物 {len(artifacts)} 件を元の依頼と照合中...",
+                        }
+                        yield {
+                            "type": "verification",
+                            "status": "started",
+                            "round": 1,
+                            "max_rounds": self.config.verify_max_rounds,
+                            "artifacts": artifacts,
+                        }
+                        continue
+
+                    # 検収ラウンドの応答
+                    if verify_mutations_in_round > 0:
+                        verify_any_fixes = True
+                        limit = self.config.verify_max_rounds
+                        if limit == 0 or verify_rounds_used < limit:
+                            # 直した成果物は再検収する
+                            verify_rounds_used += 1
+                            verify_mutations_in_round = 0
+                            artifacts = collect_artifacts(
+                                tool_results,
+                                diff_workspace_snapshots(
+                                    workspace_snapshot_before,
+                                    snapshot_workspace(self.config.workspace_dir),
+                                ),
+                            )
+                            messages.append({"role": "assistant", "content": reply_text})
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": build_verification_instruction(
+                                        user_text=user_text,
+                                        artifacts=artifacts,
+                                        round_no=verify_rounds_used,
+                                        max_rounds=limit,
+                                        is_recheck=True,
+                                    ),
+                                }
+                            )
+                            yield {
+                                "type": "phase",
+                                "phase": "verifying",
+                                "step": step,
+                                "detail": f"検収 {verify_rounds_used} 周目: 修正後の成果物を再検収中...",
+                            }
+                            yield {
+                                "type": "verification",
+                                "status": "recheck",
+                                "round": verify_rounds_used,
+                                "max_rounds": limit,
+                                "artifacts": artifacts,
+                            }
+                            continue
+                        # 上限到達後も修正が続いた = 未検収の修正が残る可能性がある。
+                        # できたことにせず、未達として正直に注記して終える。
+                        final_reply = (
+                            reply_text
+                            + f"\n\n【検収】周回上限（{limit}周）に達したため検収を打ち切りました。"
+                            "最終周回でも修正が行われており、未検証の点が残っている可能性があります。"
+                        )
+                        verify_status = "incomplete"
+                        break
+
+                    final_reply = reply_text
+                    verify_status = "fixed" if verify_any_fixes else "passed"
                     break
 
                 assistant_msg: dict[str, Any] = {
@@ -532,6 +782,9 @@ class AgentRunner:
                 batch_images: list[tuple[str, str]] = []
                 for call_id, tool_name, tr in batch_results:
                     tool_results.append(tr)
+                    if verify_triggered and tr.ok and tr.name in ARTIFACT_MUTATION_TOOLS:
+                        # 検収ラウンド中のファイル修正 = 直し作業。再検収の要否判定に使う。
+                        verify_mutations_in_round += 1
                     if tr.name == "update_plan" and tr.ok and isinstance(tr.meta.get("steps"), list):
                         yield {"type": "plan_update", "steps": tr.meta["steps"]}
                     yield {
@@ -583,12 +836,40 @@ class AgentRunner:
             else:
                 if not final_reply:
                     final_reply = f"（最大ステップ数 {self.config.max_steps} に到達したため停止しました）"
+                    if verify_triggered:
+                        final_reply += (
+                            "\n【検収】検収が完了する前にステップ上限に達したため、"
+                            "成果物は未検収の可能性があります。"
+                        )
+                        verify_status = "incomplete"
 
         except asyncio.CancelledError:
             aborted = True
         except Exception as exc:
             yield {"type": "error", "message": f"エージェント実行エラー: {exc}"}
             return
+
+        # commit には検収自体の確認作業（読み直し・画像確認・チェック実行）の
+        # ログを含めない。ただし検収で直した write_file / edit_file は最終状態の
+        # 一部として要約へ反映する。
+        if verify_commit_boundary is not None:
+            commit_tool_results = tool_results[:verify_commit_boundary] + [
+                tr
+                for tr in tool_results[verify_commit_boundary:]
+                if tr.ok and tr.name in ARTIFACT_MUTATION_TOOLS
+            ]
+        else:
+            commit_tool_results = tool_results
+
+        if aborted and verify_triggered and verify_status == "skipped":
+            verify_status = "incomplete"
+        if verify_triggered:
+            yield {
+                "type": "verification",
+                "status": verify_status,
+                "round": verify_rounds_used,
+                "max_rounds": self.config.verify_max_rounds,
+            }
 
         active_profile = self.config.get_active_profile()
         preferred_family = active_profile.template_family if active_profile else "auto"
@@ -635,7 +916,7 @@ class AgentRunner:
                     user_text=user_text,
                     image_count=len(images),
                     final_reply=final_reply,
-                    tool_results=tool_results,
+                    tool_results=commit_tool_results,
                     template_family=resolved_family,
                     commit_mode=self.config.commit_mode,
                     max_chars=self.config.commit_max_chars,
@@ -678,7 +959,7 @@ class AgentRunner:
 
         turn_user_summary = prepare_user_commit_text(user_text, image_count=len(images))
         turn_assistant_summary = (
-            build_assistant_commit_template(final_reply, tool_results, max_chars=self.config.commit_max_chars)
+            build_assistant_commit_template(final_reply, commit_tool_results, max_chars=self.config.commit_max_chars)
             if final_reply
             else ""
         )
@@ -712,4 +993,10 @@ class AgentRunner:
             "steps": steps_run,
             "duration_ms": int((time.perf_counter() - t_start) * 1000),
             "stats": stats,
+            "verification": {
+                "triggered": verify_triggered,
+                "rounds": verify_rounds_used,
+                "max_rounds": self.config.verify_max_rounds,
+                "status": verify_status,
+            },
         }

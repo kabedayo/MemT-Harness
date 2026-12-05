@@ -94,7 +94,9 @@ async def test_agent_loop_executes_tool_and_commits_summary_only(tmp_path: Path)
     events = [ev async for ev in runner.run_turn(user_text="demo.txt を作って")]
 
     assert (tmp_path / "demo.txt").read_text(encoding="utf-8") == "hello memt\n"
-    assert len(client.chat_calls) == 2
+    # 生成2回（ツール実行→ドラフト応答）＋検収ループの検収生成1回 = 3回。
+    # FakeLlamaClient は検収ラウンドでも同じテキストを返し、修正なしで検収が完了する。
+    assert len(client.chat_calls) == 3
     assert client.chat_calls[0]["cache_prompt"] is False
     assert client.chat_calls[1]["cache_prompt"] is True
     # Ledger injected into system prompt

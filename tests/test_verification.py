@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import pytest
+
+from backend.agent import (
+    AgentRunner,
+    build_verification_instruction,
+    classify_artifact_kind,
+    collect_artifacts,
+    diff_workspace_snapshots,
+    snapshot_workspace,
+)
+from backend.config import HarnessConfig
+from backend.llama_client import ServerStatus, StreamEvent
+from backend.tools import ToolResult
+
+
+class ScriptedClient:
+    """応答スクリプトを順に返すフェイククライアント。
+
+    スクリプトの 1 要素 = 1 回の生成呼び出し。
+    - ("text", "...")        : テキスト応答のみ（ツールコールなし）
+    - ("tool", name, args)   : ツールコール 1 件（args は dict）
+    """
+
+    def __init__(self, script: list[tuple]) -> None:
+        self.script = list(script)
+        self.chat_calls: list[dict[str, Any]] = []
+        self.commits: list[dict[str, Any]] = []
+        self.ledger: dict[str, Any] = {"enabled": True, "items": []}
+        self._idx = 0
+
+    async def get_status(self) -> ServerStatus:
+        return ServerStatus(
+            connected=True,
+            server_url="http://mock",
+            model_name="Qwen4-35B-MemT",
+            total_slots=1,
+            is_qwen4_template=True,
+            vision_enabled=True,
+            memt_enabled=True,
+            persist_configured=True,
+            persist_enabled=True,
+            state_file="/tmp/mock_state.gguf",
+            ledger=self.ledger,
+        )
+
+    async def get_ledger(self) -> dict[str, Any]:
+        return self.ledger
+
+    async def stream_chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        slot_id: int,
+        temperature: float = 0.0,
+        max_tokens: int = 2048,
+        enable_thinking: bool = False,
+        parallel_tool_calls: bool = True,
+        cache_prompt: bool = True,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        self.chat_calls.append(
+            {"messages": list(messages), "slot_id": slot_id, "cache_prompt": cache_prompt}
+        )
+        if self._idx >= len(self.script):
+            yield StreamEvent(kind="content", text="（スクリプト終了）")
+            yield StreamEvent(kind="done", tool_calls=[], finish_reason="stop")
+            return
+        action = self.script[self._idx]
+        self._idx += 1
+        if action[0] == "text":
+            yield StreamEvent(kind="content", text=action[1])
+            yield StreamEvent(kind="done", tool_calls=[], finish_reason="stop")
+        elif action[0] == "tool":
+            _, name, args = action
+            yield StreamEvent(
+                kind="done",
+                tool_calls=[
+                    {
+                        "id": f"tc_{self._idx}",
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(args, ensure_ascii=False),
+                        },
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        else:  # pragma: no cover
+            raise AssertionError(f"unknown script action: {action!r}")
+
+    async def commit_turn(self, *, prompt: str, slot_id: int) -> dict[str, Any]:
+        self.commits.append({"prompt": prompt, "slot_id": slot_id})
+        return {"ok": True}
+
+
+def _make_runner(client: ScriptedClient, tmp_path: Path, **cfg_kwargs: Any) -> AgentRunner:
+    cfg = HarnessConfig(
+        llama_server_url="http://mock",
+        workspace_dir=str(tmp_path),
+        auto_commit=True,
+        **cfg_kwargs,
+    )
+    return AgentRunner(client=client, config=cfg)  # type: ignore[arg-type]
+
+
+def _turn_complete(events: list[dict[str, Any]]) -> dict[str, Any]:
+    completes = [e for e in events if e["type"] == "turn_complete"]
+    assert completes, events
+    return completes[-1]
+
+
+def _verification_instructions(client: ScriptedClient) -> list[str]:
+    """差し込まれた検収指示文を、重複を除いて差し込み順に集める。
+
+    指示文は会話履歴に残るため、後続の生成呼び出しにも同じ文面が現れる。
+    周回ごとに文面（周回ラベル）が変わるので、文字列単位で重複を除けば
+    差し込まれた回数と順序が復元できる。
+    """
+    found: list[str] = []
+    for call in client.chat_calls:
+        for msg in call["messages"]:
+            content = msg.get("content")
+            if msg.get("role") == "user" and isinstance(content, str) and "【システム通知: 検収" in content:
+                if content not in found:
+                    found.append(content)
+    return found
+
+
+# --- 発動条件 -----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_verification_triggers_for_artifact_turn_and_passes(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "demo.txt", "content": "hello\n"}),
+            ("text", "demo.txt を作成しました。"),
+            # 検収ラウンド: 読み直して確認し、問題なしと報告する
+            ("tool", "read_file", {"path": "demo.txt"}),
+            ("text", "検収結果: demo.txt の内容は依頼どおりでした。未達はありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="demo.txt に hello と書いて")]
+
+    assert (tmp_path / "demo.txt").read_text(encoding="utf-8") == "hello\n"
+
+    # 検収指示が元の依頼文と成果物パスを含んで差し込まれている
+    instructions = _verification_instructions(client)
+    assert len(instructions) == 1
+    assert "demo.txt に hello と書いて" in instructions[0]
+    assert "demo.txt" in instructions[0]
+    assert "read_file" in instructions[0]
+
+    complete = _turn_complete(events)
+    assert complete["verification"] == {
+        "triggered": True,
+        "rounds": 1,
+        "max_rounds": 2,
+        "status": "passed",
+    }
+    assert any(
+        e["type"] == "verification" and e["status"] == "started" for e in events
+    )
+
+    # commit はターン全体で 1 回だけ。検収中の読み直しは commit 要約に入らない
+    assert len(client.commits) == 1
+    committed = client.commits[0]["prompt"]
+    assert "作成/書込:demo.txt" in committed
+    assert "参照:demo.txt" not in committed
+
+
+@pytest.mark.asyncio
+async def test_verification_not_triggered_for_chat_only_turn(tmp_path: Path) -> None:
+    client = ScriptedClient([("text", "こんにちは！")])
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="あいさつして")]
+
+    assert len(client.chat_calls) == 1
+    assert _verification_instructions(client) == []
+    complete = _turn_complete(events)
+    assert complete["verification"]["triggered"] is False
+    assert complete["verification"]["status"] == "skipped"
+    assert len(client.commits) == 1
+
+
+@pytest.mark.asyncio
+async def test_verification_triggered_by_shell_generated_file(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": "printf 'gen\\n' > gen.txt"}),
+            ("text", "gen.txt を生成しました。"),
+            ("tool", "read_file", {"path": "gen.txt"}),
+            ("text", "検収結果: gen.txt の内容を確認しました。未達はありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="gen.txt をシェルで作って")]
+
+    started = [e for e in events if e["type"] == "verification" and e["status"] == "started"]
+    assert started, events
+    artifact_paths = [a["path"] for a in started[0]["artifacts"]]
+    assert "gen.txt" in artifact_paths
+    assert _turn_complete(events)["verification"]["status"] == "passed"
+
+
+# --- 不一致 → 修正 → 再検収 ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_verification_fix_then_recheck_passes(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "out.txt", "content": "名前: たろう\n個数: 2\n"}),
+            ("text", "書きました。"),
+            # 検収 1 周目: 読み直して不一致に気づき、その場で直す
+            ("tool", "read_file", {"path": "out.txt"}),
+            ("tool", "edit_file", {"path": "out.txt", "old_text": "個数: 2", "new_text": "個数: 3"}),
+            ("text", "検収で個数の不一致（2→3）を直しました。"),
+            # 検収 2 周目（再検収）: 読み直して問題なし
+            ("tool", "read_file", {"path": "out.txt"}),
+            ("text", "検収結果: 全て依頼どおりです。未達はありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [
+        ev async for ev in runner.run_turn(user_text="out.txt に「名前: たろう」と「個数: 3」を書いて")
+    ]
+
+    assert "個数: 3" in (tmp_path / "out.txt").read_text(encoding="utf-8")
+
+    instructions = _verification_instructions(client)
+    assert len(instructions) == 2
+    assert "再検収" in instructions[1]
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["rounds"] == 2
+    assert complete["verification"]["status"] == "fixed"
+
+    # commit は 1 回。検収で直した edit は要約に含み、検収中の読み直しは含めない
+    assert len(client.commits) == 1
+    committed = client.commits[0]["prompt"]
+    assert "編集:out.txt" in committed
+    assert "参照:out.txt" not in committed
+
+
+# --- 周回上限と設定値の反映 ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_verification_limit_reached_marks_incomplete(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "a.txt", "content": "x"}),
+            ("text", "作りました。"),
+            # 検収 1 周目で直すが、上限 1 周のため再検収できない
+            ("tool", "edit_file", {"path": "a.txt", "old_text": "x", "new_text": "y"}),
+            ("text", "直しました。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path, verify_max_rounds=1)
+    events = [ev async for ev in runner.run_turn(user_text="a.txt に x を書いて")]
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["rounds"] == 1
+    assert complete["verification"]["status"] == "incomplete"
+    # 未検収の可能性が最終報告へ正直に注記される
+    assert "【検収】" in complete["final_reply"]
+    assert "打ち切り" in complete["final_reply"]
+
+
+@pytest.mark.asyncio
+async def test_verification_respects_configured_rounds(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "b.txt", "content": "0"}),
+            ("text", "作りました。"),
+            ("tool", "edit_file", {"path": "b.txt", "old_text": "0", "new_text": "1"}),
+            ("text", "1 に直しました。"),
+            ("tool", "edit_file", {"path": "b.txt", "old_text": "1", "new_text": "2"}),
+            ("text", "2 に直しました。"),
+            ("text", "検収結果: 問題ありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path, verify_max_rounds=3)
+    events = [ev async for ev in runner.run_turn(user_text="b.txt を作って")]
+
+    complete = _turn_complete(events)
+    # 既定の 2 周では打ち切られず、設定どおり 3 周目で完了する
+    assert complete["verification"]["rounds"] == 3
+    assert complete["verification"]["status"] == "fixed"
+    assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "2"
+
+
+@pytest.mark.asyncio
+async def test_verification_unlimited_rounds_not_cut_off(tmp_path: Path) -> None:
+    script: list[tuple] = [
+        ("tool", "write_file", {"path": "c.txt", "content": "0"}),
+        ("text", "作りました。"),
+    ]
+    for n in range(4):
+        script.append(
+            ("tool", "edit_file", {"path": "c.txt", "old_text": str(n), "new_text": str(n + 1)})
+        )
+        script.append(("text", f"{n + 1} に直しました。"))
+    script.append(("text", "検収結果: 問題ありません。"))
+
+    client = ScriptedClient(script)
+    runner = _make_runner(client, tmp_path, verify_max_rounds=0)  # 0 = 無制限
+    events = [ev async for ev in runner.run_turn(user_text="c.txt を作って")]
+
+    complete = _turn_complete(events)
+    # 4 回直して 5 周目でクリーンに終わる（周回数では打ち切られない）
+    assert complete["verification"]["rounds"] == 5
+    assert complete["verification"]["status"] == "fixed"
+    assert "打ち切り" not in complete["final_reply"]
+    assert (tmp_path / "c.txt").read_text(encoding="utf-8") == "4"
+
+
+# --- ヘルパーの単体テスト -------------------------------------------------------
+
+
+def test_verify_max_rounds_default_is_two() -> None:
+    assert HarnessConfig().verify_max_rounds == 2
+
+
+def test_classify_artifact_kind() -> None:
+    assert classify_artifact_kind("output/render.png") == "image"
+    assert classify_artifact_kind("photo.JPG") == "image"
+    assert classify_artifact_kind("scripts/make.py") == "code"
+    assert classify_artifact_kind("index.html") == "code"
+    assert classify_artifact_kind("notes/report.md") == "text"
+
+
+def test_collect_artifacts_merges_tool_results_and_snapshot_diff() -> None:
+    results = [
+        ToolResult(name="write_file", ok=True, summary="s", model_output="o", path="a.py"),
+        ToolResult(name="edit_file", ok=False, summary="s", model_output="o", path="bad.py"),
+        ToolResult(name="read_file", ok=True, summary="s", model_output="o", path="a.py"),
+    ]
+    artifacts = collect_artifacts(results, snapshot_changed=["a.py", "render.png"])
+    by_path = {a["path"]: a["kind"] for a in artifacts}
+    assert by_path == {"a.py": "code", "render.png": "image"}
+
+
+def test_snapshot_diff_detects_created_and_modified_files(tmp_path: Path) -> None:
+    (tmp_path / "keep.txt").write_text("same", encoding="utf-8")
+    before = snapshot_workspace(str(tmp_path))
+    assert diff_workspace_snapshots(before, snapshot_workspace(str(tmp_path))) == []
+
+    (tmp_path / "new.txt").write_text("new", encoding="utf-8")
+    (tmp_path / "keep.txt").write_text("changed!", encoding="utf-8")
+    changed = diff_workspace_snapshots(before, snapshot_workspace(str(tmp_path)))
+    assert changed == ["keep.txt", "new.txt"]
+
+
+def test_verification_instruction_includes_kind_guidance_and_round_label() -> None:
+    artifacts = [
+        {"path": "render.png", "kind": "image"},
+        {"path": "make.py", "kind": "code"},
+        {"path": "report.md", "kind": "text"},
+    ]
+    text = build_verification_instruction(
+        user_text="シーンを作って",
+        artifacts=artifacts,
+        round_no=1,
+        max_rounds=2,
+        is_recheck=False,
+    )
+    assert "検収 1/2 周目" in text
+    assert "シーンを作って" in text
+    assert "view_image" in text
+    assert "py_compile" in text
+    assert "read_file" in text
+    assert "未達" in text
+
+    unlimited = build_verification_instruction(
+        user_text="シーンを作って",
+        artifacts=artifacts,
+        round_no=3,
+        max_rounds=0,
+        is_recheck=True,
+    )
+    assert "周回上限なし" in unlimited
+    assert "再検収" in unlimited

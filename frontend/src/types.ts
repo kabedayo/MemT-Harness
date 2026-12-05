@@ -108,6 +108,7 @@ export interface HarnessConfig {
   temperature: number;
   max_tokens: number;
   max_steps: number;
+  verify_max_rounds: number;
   parallel_tool_calls: boolean;
   planning_mode: boolean;
   proxy_auto_commit: boolean;

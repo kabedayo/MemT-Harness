@@ -142,6 +142,7 @@ export function SettingsModal({
           temperature: Number(draft.temperature),
           max_tokens: Number(draft.max_tokens),
           max_steps: Number(draft.max_steps),
+          verify_max_rounds: Number(draft.verify_max_rounds ?? 2),
           parallel_tool_calls: draft.parallel_tool_calls,
           planning_mode: draft.planning_mode,
           proxy_auto_commit: draft.proxy_auto_commit,
@@ -400,6 +401,25 @@ export function SettingsModal({
                   value={draft.max_steps}
                   onChange={(e) => setDraft((c) => ({ ...c, max_steps: Number(e.target.value) || 15 }))}
                 />
+              </div>
+
+              <div className="field-group">
+                <span className="field-label">
+                  <span>検収ループの最大周回数</span>
+                  <span>成果物があるターンで、最終報告の前に元の依頼と成果物を照合する回数（直すたびに再検収）</span>
+                </span>
+                <div className="preset-row">
+                  {[1, 2, 3, 5, 0].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={`btn sm ${(draft.verify_max_rounds ?? 2) === n ? "primary" : ""}`}
+                      onClick={() => setDraft((c) => ({ ...c, verify_max_rounds: n }))}
+                    >
+                      {n === 0 ? "無制限" : `${n}周`}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="field-group">

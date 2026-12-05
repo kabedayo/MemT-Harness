@@ -90,6 +90,17 @@ def default_model_profiles() -> list[ModelProfile]:
             ),
         ),
         ModelProfile(
+            id="gemma-27b-v2-memt",
+            name="27B v2 MemT (Gemma)",
+            server_url="http://127.0.0.1:18086",
+            template_family="gemma",
+            launch=ServerLaunchConfig(
+                state_file=str(state_dir / "gemma_27b_v2_state.gguf"),
+                ctx_size=32768,
+                port=18086,
+            ),
+        ),
+        ModelProfile(
             id="qwen35-9b-memt",
             name="Qwen3.5-9B MemT",
             server_url="http://127.0.0.1:18087",
@@ -119,6 +130,8 @@ class HarnessConfig(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=64, le=131072)
     max_steps: int = Field(default=15, ge=1, le=100)
+    # 検収ループの最大周回数（成果物があるターンで、報告前に依頼と成果物を照合する回数）。0 = 無制限
+    verify_max_rounds: int = Field(default=2, ge=0, le=99)
     parallel_tool_calls: bool = True
     planning_mode: bool = True
     proxy_auto_commit: bool = True
@@ -147,6 +160,7 @@ class ConfigUpdate(BaseModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=64, le=131072)
     max_steps: int | None = Field(default=None, ge=1, le=100)
+    verify_max_rounds: int | None = Field(default=None, ge=0, le=99)
     parallel_tool_calls: bool | None = None
     planning_mode: bool | None = None
     proxy_auto_commit: bool | None = None
