@@ -170,6 +170,7 @@ async def test_verification_triggers_for_artifact_turn_and_passes(tmp_path: Path
         "rounds": 1,
         "max_rounds": 2,
         "status": "passed",
+        "cap_reached": False,
     }
     assert any(
         e["type"] == "verification" and e["status"] == "started" for e in events
@@ -596,3 +597,127 @@ def test_verification_instruction_includes_image_section() -> None:
     assert "render.png" in text
     # 画像生成スクリプトは再読だけで済ませない旨も入っている
     assert "実行して生成された画像" in text
+
+
+# --- ステップ上限到達時の検収移行 ---------------------------------------------
+# 本体がステップ上限で終わっても、成果物があるターンは検収へ入る。
+# 検収側のステップは本体の max_steps とは別枠で数える。
+
+
+@pytest.mark.asyncio
+async def test_verification_runs_when_step_cap_hit_with_artifacts(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "demo.txt", "content": "hello\n"}),
+            # 最終報告（ドラフト）を出さないまま本体ステップを使い切る
+            ("tool", "run_shell", {"command": "ls"}),
+            # ここで本体ステップ上限に到達し、検収フェーズへ移行する
+            ("tool", "read_file", {"path": "demo.txt"}),
+            ("text", "検収結果: demo.txt の内容は依頼どおりでした。未達はありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path, max_steps=2)
+    events = [ev async for ev in runner.run_turn(user_text="demo.txt に hello と書いて")]
+
+    # 検収は「ステップ上限到達」を理由に発動し、上限到達の通知が差し込まれる
+    started = [
+        e for e in events if e["type"] == "verification" and e["status"] == "started"
+    ]
+    assert len(started) == 1
+    assert started[0].get("trigger") == "step_cap"
+    instructions = _verification_instructions(client)
+    assert len(instructions) == 1
+    assert "ステップ上限到達" in instructions[0]
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["triggered"] is True
+    assert complete["verification"]["status"] == "passed"
+    assert complete["verification"]["cap_reached"] is True
+    # 最終報告に、本体がステップ上限で終了したことと検収結果が明記される
+    assert "ステップ上限" in complete["final_reply"]
+    assert "passed" in complete["final_reply"]
+
+    # commit は 1 回。検収中の読み直しは要約へ入らない
+    assert len(client.commits) == 1
+    assert "作成/書込:demo.txt" in client.commits[0]["prompt"]
+    assert "参照:demo.txt" not in client.commits[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_verification_not_triggered_when_step_cap_hit_without_artifacts(
+    tmp_path: Path,
+) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "read_file", {"path": "missing.txt"}),
+            ("tool", "read_file", {"path": "missing.txt"}),
+        ]
+    )
+    runner = _make_runner(client, tmp_path, max_steps=2)
+    events = [ev async for ev in runner.run_turn(user_text="missing.txt を読んで")]
+
+    assert len(client.chat_calls) == 2
+    assert _verification_instructions(client) == []
+    complete = _turn_complete(events)
+    assert complete["verification"]["triggered"] is False
+    assert complete["verification"]["status"] == "skipped"
+    assert complete["verification"]["cap_reached"] is False
+    assert "最大ステップ数 2" in complete["final_reply"]
+
+
+@pytest.mark.asyncio
+async def test_verification_fix_at_step_cap_then_recheck_passes(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "demo.txt", "content": "helo\n"}),
+            ("tool", "read_file", {"path": "demo.txt"}),
+            # 上限到達 → 検収 1 周目: 誤字を見つけて直す
+            (
+                "tool",
+                "edit_file",
+                {"path": "demo.txt", "old_text": "helo", "new_text": "hello"},
+            ),
+            ("text", "検収で誤字を見つけたので直しました。"),
+            # 再検収: 読み直して問題なし
+            ("tool", "read_file", {"path": "demo.txt"}),
+            ("text", "検収結果: demo.txt は依頼どおりでした。未達はありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path, max_steps=2)
+    events = [ev async for ev in runner.run_turn(user_text="demo.txt に hello と書いて")]
+
+    assert (tmp_path / "demo.txt").read_text(encoding="utf-8") == "hello\n"
+    complete = _turn_complete(events)
+    assert complete["verification"]["status"] == "fixed"
+    assert complete["verification"]["rounds"] == 2
+    assert complete["verification"]["cap_reached"] is True
+    assert "ステップ上限" in complete["final_reply"]
+
+
+@pytest.mark.asyncio
+async def test_verification_image_check_required_when_step_cap_hit(
+    tmp_path: Path,
+) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            # ドラフトを出さないまま本体ステップを使い切る
+            ("tool", "run_shell", {"command": "ls"}),
+            # 上限到達 → 検収へ移行。実物を見ずに報告 → 差し戻される
+            ("text", "検収結果: render.png は問題ありません。"),
+            ("tool", "view_image", {"path": "render.png"}),
+            ("text", "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path, max_steps=2)
+    events = [ev async for ev in runner.run_turn(user_text="render.png を作って")]
+
+    blocked = _image_check_events(events)
+    assert len(blocked) == 1
+    assert blocked[0]["unviewed"] == ["render.png"]
+    assert blocked[0]["unjudged"] == ["render.png"]
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["status"] == "passed"
+    assert complete["verification"]["cap_reached"] is True
+    assert "ステップ上限" in complete["final_reply"]

@@ -302,6 +302,16 @@ def _parse_error_tool_result(
 # 揃わない限り合格にしない。空・単色などの NG 判定は、「未達」の明記がない限り
 # 報告で済ませず修正へ差し戻す（空の Blender スクリプトが「完走」扱いに
 # なった失敗ケースへの対策）。
+# ステップ上限で本体が終了したターンも、成果物があれば検収へ移行する
+# （上限で切れたターンが未検収のまま終わる穴への対策。Q5 実走で、成果物が
+# 成立していたのに検収が skipped になった事例）。検収側のステップ消費は
+# 本体の max_steps とは別の枠（_VERIFY_STEP_BUDGET）で数える。
+
+# 検収フェーズ専用のステップ予算。本体ターンの max_steps とは別枠で数え、
+# 検収が始まった時点（通常のドラフト応答・ステップ上限到達のどちらでも）
+# からこのステップ数だけ生成・ツール実行を許可する。周回上限
+# （verify_max_rounds）に加えて、検収側の暴走を防ぐための天井。
+_VERIFY_STEP_BUDGET = 30
 
 ARTIFACT_MUTATION_TOOLS = ("write_file", "edit_file")
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -770,10 +780,90 @@ class AgentRunner:
         # 現在の検収周回で view_image が成功した画像（正規化パス）。
         # 周回が進むごとにリセットし、「その周回で実物を見た」ことの証跡にする。
         verify_viewed_images: set[str] = set()
+        cap_hit = False  # 本体ターンがステップ上限で終了し、検収へ移行したか
 
+        step = 0
+        main_steps_used = 0
+        verify_steps_used = 0
         try:
-            for step in range(1, self.config.max_steps + 1):
+            while True:
+                # --- ステップ予算の判定 ---------------------------------
+                # 本体ステップは config.max_steps まで。検収が始まった後は
+                # 検収専用の別枠（_VERIFY_STEP_BUDGET）で数える。
+                if not verify_triggered:
+                    if main_steps_used >= self.config.max_steps:
+                        # 本体がステップ上限に到達。成果物があるターンでは、
+                        # 最終報告を確定する前に検収フェーズへ移行する。
+                        artifacts_at_cap = collect_artifacts(
+                            tool_results,
+                            diff_workspace_snapshots(
+                                workspace_snapshot_before,
+                                snapshot_workspace(self.config.workspace_dir),
+                            ),
+                        )
+                        if not artifacts_at_cap:
+                            final_reply = (
+                                f"（最大ステップ数 {self.config.max_steps} に到達したため停止しました）"
+                            )
+                            break
+                        cap_hit = True
+                        verify_triggered = True
+                        verify_commit_boundary = len(tool_results)
+                        verify_rounds_used = 1
+                        verify_mutations_in_round = 0
+                        verify_viewed_images = set()
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"【システム通知: ステップ上限到達】本体ターンはステップ上限"
+                                    f"（{self.config.max_steps}）に達したため、作業ステップはここで終了します。\n"
+                                    + build_verification_instruction(
+                                        user_text=user_text,
+                                        artifacts=artifacts_at_cap,
+                                        round_no=1,
+                                        max_rounds=self.config.verify_max_rounds,
+                                        is_recheck=False,
+                                    )
+                                ),
+                            }
+                        )
+                        yield {
+                            "type": "phase",
+                            "phase": "verifying",
+                            "step": step,
+                            "detail": (
+                                f"検収 1 周目: ステップ上限到達のため検収へ移行し、"
+                                f"成果物 {len(artifacts_at_cap)} 件を元の依頼と照合中..."
+                            ),
+                        }
+                        yield {
+                            "type": "verification",
+                            "status": "started",
+                            "round": 1,
+                            "max_rounds": self.config.verify_max_rounds,
+                            "artifacts": artifacts_at_cap,
+                            "trigger": "step_cap",
+                        }
+                elif verify_steps_used >= _VERIFY_STEP_BUDGET:
+                    # 検収側の別枠も使い切った。未検収を正直に注記して終える。
+                    if not final_reply:
+                        final_reply = (
+                            f"（最大ステップ数 {self.config.max_steps} に到達したため停止しました）"
+                        )
+                    final_reply += (
+                        "\n【検収】検収が完了する前にステップ上限に達したため、"
+                        "成果物は未検収の可能性があります。"
+                    )
+                    verify_status = "incomplete"
+                    break
+
+                step += 1
                 steps_run = step
+                if verify_triggered:
+                    verify_steps_used += 1
+                else:
+                    main_steps_used += 1
                 if cancel_event is not None and cancel_event.is_set():
                     aborted = True
                     break
@@ -1216,15 +1306,6 @@ class AgentRunner:
                     break
 
                 yield {"type": "step_next", "step": step + 1}
-            else:
-                if not final_reply:
-                    final_reply = f"（最大ステップ数 {self.config.max_steps} に到達したため停止しました）"
-                    if verify_triggered:
-                        final_reply += (
-                            "\n【検収】検収が完了する前にステップ上限に達したため、"
-                            "成果物は未検収の可能性があります。"
-                        )
-                        verify_status = "incomplete"
 
         except asyncio.CancelledError:
             aborted = True
@@ -1246,6 +1327,18 @@ class AgentRunner:
 
         if aborted and verify_triggered and verify_status == "skipped":
             verify_status = "incomplete"
+        # ステップ上限で本体が終了したターンは、検収結果と併せて上限到達の
+        # 事実を最終報告へ明記する（モデルの報告文に既に含まれていれば補わない）。
+        if (
+            cap_hit
+            and not aborted
+            and final_reply
+            and "ステップ上限" not in final_reply
+        ):
+            final_reply += (
+                f"\n\n【検収】本体ターンはステップ上限（{self.config.max_steps}）に達して終了しました。"
+                f"成果物の検収は別枠で実施しました（結果: {verify_status}）。"
+            )
         if verify_triggered:
             yield {
                 "type": "verification",
@@ -1381,6 +1474,7 @@ class AgentRunner:
                 "rounds": verify_rounds_used,
                 "max_rounds": self.config.verify_max_rounds,
                 "status": verify_status,
+                "cap_reached": cap_hit,
             },
             "recovery": {
                 "parse_failures": parse_failure_counter[0],
