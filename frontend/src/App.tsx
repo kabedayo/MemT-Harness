@@ -22,6 +22,7 @@ import {
   saveSession,
   selectModelProfile,
   setPersist,
+  shutdownHarness,
   streamChatTurn,
   trashMemory,
   updateConfig,
@@ -102,6 +103,7 @@ export function App() {
   const [proxyStats, setProxyStats] = useState<ProxyStats | null>(null);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [busy, setBusy] = useState(false);
+  const [harnessStopped, setHarnessStopped] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [progress, setProgress] = useState<LiveProgress>({
@@ -205,6 +207,28 @@ export function App() {
       showToast("設定を更新しました");
     } catch (err) {
       showToast(`設定エラー: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleShutdown = async () => {
+    if (
+      !window.confirm(
+        "モデルサーバーとハーネスを停止しますか？\n（MemT の状態は保存されてから停止します）"
+      )
+    )
+      return;
+    try {
+      await shutdownHarness();
+      setHarnessStopped(true);
+    } catch {
+      // 応答が届く前に接続が切れた可能性もあるため、落ちていれば停止扱いにする
+      await new Promise((r) => setTimeout(r, 1200));
+      try {
+        await fetchStatus();
+        showToast("停止に失敗しました");
+      } catch {
+        setHarnessStopped(true);
+      }
     }
   };
 
@@ -655,6 +679,26 @@ export function App() {
     }
   };
 
+  if (harnessStopped) {
+    return (
+      <div
+        className="app-layout"
+        style={{ alignItems: "center", justifyContent: "center" }}
+      >
+        <div style={{ textAlign: "center", padding: 24, maxWidth: 480 }}>
+          <h2 style={{ marginBottom: 12 }}>停止しました</h2>
+          <p style={{ color: "var(--muted-fg)", lineHeight: 1.8, fontSize: 13.5 }}>
+            モデルサーバーとハーネスを停止しました。
+            <br />
+            もう一度起動するときは、デスクトップのランチャーを開くか、
+            <br />
+            ターミナルで <code>memt-start</code> を実行してください。
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app-layout">
       <Sidebar
@@ -692,6 +736,7 @@ export function App() {
         onRestoreMemory={handleRestoreMemory}
         onDeleteMemory={handleDeleteMemory}
         onSelectProfile={handleSelectProfile}
+        onShutdown={handleShutdown}
         onOpenSettings={(tab = "inference") => {
           setSettingsTab(tab);
           setSettingsOpen(true);

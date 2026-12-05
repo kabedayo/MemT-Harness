@@ -11,6 +11,7 @@ import {
   PanelLeftOpen,
   Pencil,
   Plus,
+  Power,
   RefreshCw,
   RotateCcw,
   Search,
@@ -80,6 +81,7 @@ export function Sidebar({
   onDeleteMemory,
   onSelectProfile,
   onOpenSettings,
+  onShutdown,
   proxyAutoCommits,
 }: {
   collapsed: boolean;
@@ -117,6 +119,7 @@ export function Sidebar({
   onDeleteMemory: (slot: MemorySlot) => Promise<void>;
   onSelectProfile: (profileId: string) => Promise<void>;
   onOpenSettings: (tab?: "inference" | "server" | "proxy") => void;
+  onShutdown: () => void;
 }) {
   const [wsInput, setWsInput] = useState("");
   const [urlInput, setUrlInput] = useState("");
@@ -178,6 +181,15 @@ export function Sidebar({
           >
             <MessageSquarePlus size={17} />
           </button>
+          <button
+            type="button"
+            className="icon-btn shutdown-icon-btn"
+            disabled={busy}
+            onClick={onShutdown}
+            title="サーバーとハーネスを停止する"
+          >
+            <Power size={17} />
+          </button>
         </div>
       </aside>
     );
@@ -205,6 +217,19 @@ export function Sidebar({
             <PanelLeftClose size={15} />
           </button>
         </div>
+      </div>
+
+      <div style={{ padding: "8px 12px 0" }}>
+        <button
+          type="button"
+          className="shutdown-btn"
+          disabled={busy}
+          onClick={onShutdown}
+          title="モデルサーバーとハーネス本体を停止します"
+        >
+          <Power size={14} />
+          サーバーを停止
+        </button>
       </div>
 
       <div className="sidebar-scroll">

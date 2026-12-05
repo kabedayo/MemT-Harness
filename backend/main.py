@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -145,6 +146,30 @@ def create_app(
     turn_lock = asyncio.Lock()
     active_cancel_event: dict[str, asyncio.Event | None] = {"event": None}
     recent_turns: list[dict[str, str]] = []
+
+    # --- ハーネス全体の停止（UI の停止ボタン用） ---
+    shutdown_state: dict[str, bool] = {"requested": False}
+
+    def schedule_process_exit() -> None:
+        """応答を返し終えた頃に自プロセスを正常終了（exit 0）させる。
+
+        まず SIGTERM で uvicorn のグレースフルシャットダウンを促し、
+        一定時間たっても終了しない場合の保険として os._exit(0) を使う。
+        テストでは app.state.schedule_exit を差し替えて無効化できる。
+        """
+
+        async def _exit_sequence() -> None:
+            await asyncio.sleep(0.7)
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except Exception:
+                pass
+            await asyncio.sleep(5.0)
+            os._exit(0)
+
+        asyncio.ensure_future(_exit_sequence())
+
+    app.state.schedule_exit = schedule_process_exit  # type: ignore[attr-defined]
 
     def get_client() -> LlamaServerClient:
         return LlamaServerClient(cfg_mgr.config.llama_server_url)
@@ -441,6 +466,23 @@ def create_app(
             "stopped": stopped,
             **server_mgr.get_info(effective_launch_config()),
         }
+
+    @app.post("/api/shutdown")
+    async def api_shutdown() -> dict[str, Any]:
+        """ハーネス全体を停止する（UI 左上の停止ボタン用）。
+
+        管理下 llama-server を通常停止（状態保存）してから、自プロセスを
+        正常終了させる。二重リクエストは2回目以降を既受理として返す。
+        """
+        if turn_lock.locked():
+            raise HTTPException(status_code=409, detail="実行中のターンが完了してから停止してください")
+        if shutdown_state["requested"]:
+            return {"shutting_down": True, "server_stopped": False, "already_requested": True}
+        shutdown_state["requested"] = True
+        stopped = await server_mgr.stop()
+        scheduler = getattr(app.state, "schedule_exit", None) or schedule_process_exit
+        scheduler()
+        return {"shutting_down": True, "server_stopped": stopped, "already_requested": False}
 
     # --- Memory Slots (記憶スロット) ---
     @app.get("/api/memories")

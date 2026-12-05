@@ -65,6 +65,12 @@ export async function stopManagedServer(): Promise<ManagedServerInfo> {
   return resp.json();
 }
 
+export async function shutdownHarness(): Promise<{ shutting_down: boolean }> {
+  const resp = await fetch("/api/shutdown", { method: "POST" });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return resp.json();
+}
+
 export async function selectModelProfile(
   profileId: string,
   restartServer = false

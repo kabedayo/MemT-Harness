@@ -317,6 +317,42 @@ textarea {
   color: var(--err);
   border-color: transparent;
 }
+
+/* ハーネス全体の停止ボタン（サイドバー左上）。他の操作と誤認しないよう
+   赤系の専用スタイルにする。 */
+.shutdown-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--err);
+  background: var(--err-soft);
+  border: 1px solid var(--err);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: filter 0.12s ease, background 0.12s ease;
+}
+.shutdown-btn:hover:not(:disabled) {
+  filter: brightness(0.97);
+}
+.shutdown-btn:active:not(:disabled) {
+  filter: brightness(0.93);
+}
+.shutdown-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.shutdown-icon-btn {
+  color: var(--err);
+}
+.shutdown-icon-btn:hover:not(:disabled) {
+  background: var(--err-soft);
+  color: var(--err);
+}
 .btn.sm {
   padding: 4px 8px;
   font-size: 11.5px;
