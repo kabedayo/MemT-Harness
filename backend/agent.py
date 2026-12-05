@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 import uuid
@@ -139,9 +140,22 @@ def _parse_tool_arguments(raw_args: str) -> tuple[dict[str, Any], str | None]:
 # llama-server は、モデルが生成したツールコール引数の JSON が壊れていると
 # HTTP 500 で "Failed to parse tool call arguments as JSON: ..." を返す。
 # このクラスだけはターンを落とさず、フィードバックを会話へ追加して再生成する。
+#
+# 2026-12-05 の本番事象（および実測再現）で判明した本質的な問題:
+# 本番は temperature=0.0 のため、同じフィードバックで再生成するとモデルが
+# **バイト単位で同一の壊れたツールコールを再現**し、リトライが全て同じ箇所
+# （実測では column 2264 が4回連続）で破損した。対策として、
+# (1) 再生成時は temperature を段階的に上げて決定論的な再現を崩す、
+# (2) フィードバックを失敗回数に応じてエスカレーションする
+#     （サイズ上限を 4,000 字 → 2,000 字へ強化し、同一箇所の再破損を明示する）、
+# (3) ハーネス側パース失敗（ツール結果として返す経路）も同じターン内カウンタに
+#     合算し、誘導文も同じエスカレーションで強める、
+# (4) 回復イベントを WARNING ログ（journal）に残す。
 MAX_TOOL_CALL_PARSE_RETRIES = 3
 _TOOL_CALL_PARSE_ERROR_MARKER = "failed to parse tool call arguments"
 _KNOWN_TOOL_NAMES = ("write_file", "edit_file", "read_file", "view_image", "run_shell", "update_plan")
+
+logger = logging.getLogger(__name__)
 
 
 def _is_tool_call_parse_error(exc: BaseException) -> bool:
@@ -149,8 +163,71 @@ def _is_tool_call_parse_error(exc: BaseException) -> bool:
     return _TOOL_CALL_PARSE_ERROR_MARKER in str(exc).lower()
 
 
-def _build_parse_failure_feedback(exc: BaseException, *, attempt: int) -> str:
-    """自動回復時に会話へ差し込むフィードバック文を組み立てる。"""
+def _parse_error_column(raw: str) -> int | None:
+    """サーバー/ハーネスのパースエラー文から破損位置（column）を取り出す。"""
+    m = re.search(r"column\s+(\d+)", raw)
+    return int(m.group(1)) if m else None
+
+
+def _looks_like_truncation(raw: str) -> bool:
+    """生成がトークン上限で打ち切られた形跡（文字列が閉じていない）かどうか。
+
+    実測（2026-12-05）: 破損したツールコール引数は JSON として整形された
+    プレフィックスであり、エスケープ漏れではなく生成の途中終了だった。
+    thinking 有効時は reasoning が max_tokens を食い、ツールコール本体が
+    途中で切れる。打ち切りなら temperature や文面ではなく予算の増量と
+    thinking 無効化が効く。
+    """
+    low = raw.lower()
+    return "unterminated string" in low or "missing closing quote" in low
+
+
+def _escalation_guidance(level: int) -> str:
+    """失敗の累積回数に応じた、段階的に強まる分割書き込みの指示文。"""
+    if level >= 3:
+        return (
+            "これまでの失敗が続いています。次は必ず守ってください: "
+            "1 回の write_file / edit_file の引数は **2,000 字以内** に収め、"
+            "残りは append=true で少しずつ追記すること。"
+            "長い行・記号の連続・長い文字列リテラルは短く区切って書くこと。"
+        )
+    if level == 2:
+        return (
+            "同じ壊れ方が続いています。次は必ず守ってください: "
+            "1 回の write_file / edit_file の引数は **4,000 字以内** に収め、"
+            "残りは append=true で追記すること。"
+        )
+    return (
+        "大きなファイルは1回で書こうとせず、write_file で先頭部分を作成し、"
+        "残りを append=true で数回に分けて追記してください。"
+    )
+
+
+def _retry_temperature(base: float, attempt: int) -> float:
+    """自動回復の再生成で使う temperature。
+
+    temperature=0.0 のままだとモデルが同一の壊れた出力を決定論的に再現する
+    （実測で確認）ため、試行ごとに段階的に上げて再現を崩す。
+    設定値が既に高い場合はそちらを下回らない。
+    """
+    return max(base, 0.3 + 0.2 * attempt)
+
+
+def _build_parse_failure_feedback(
+    exc: BaseException,
+    *,
+    attempt: int,
+    level: int | None = None,
+    same_failure_column: int | None = None,
+    truncated: bool = False,
+) -> str:
+    """自動回復時に会話へ差し込むフィードバック文を組み立てる。
+
+    level はターン内の破損累積回数から決まるエスカレーション段階
+    （未指定なら attempt と同じ）。same_failure_column が渡された場合は、
+    前回と同一箇所で破損したことを明示して内容の変更を促す。
+    truncated の場合は生成が途中で打ち切られた形跡がある旨を添える。
+    """
     raw = str(exc)
     tool_name: str | None = None
     m = re.search(r'"name"\s*:\s*"([A-Za-z_][A-Za-z0-9_]*)"', raw)
@@ -158,10 +235,9 @@ def _build_parse_failure_feedback(exc: BaseException, *, attempt: int) -> str:
         tool_name = m.group(1)
     else:
         tool_name = next((n for n in _KNOWN_TOOL_NAMES if n in raw), None)
-    approx_chars: int | None = None
-    m2 = re.search(r"column\s+(\d+)", raw)
-    if m2:
-        approx_chars = int(m2.group(1))
+    approx_chars = _parse_error_column(raw)
+    if level is None:
+        level = attempt
 
     detail = "直前のツールコールは長すぎて JSON が壊れ、サーバーに受理されませんでした"
     extras: list[str] = []
@@ -169,23 +245,42 @@ def _build_parse_failure_feedback(exc: BaseException, *, attempt: int) -> str:
         extras.append(f"失敗したツール: {tool_name}")
     if approx_chars:
         extras.append(f"生成は約 {approx_chars} 字付近で破損")
+    if truncated:
+        extras.append("文字列が閉じておらず、生成が途中で打ち切られた形跡があります")
     if extras:
         detail += "（" + "、".join(extras) + "）"
+    same_note = ""
+    if same_failure_column is not None:
+        same_note = (
+            f"【重要】前回と同一箇所（約 {same_failure_column} 字付近）で再び破損しました。"
+            "同じ内容をそのまま再送しても同じ結果になります。"
+            "破損箇所を含む部分は、さらに小さく分割するか、書き方自体を変えてください。"
+        )
     return (
         f"【システム通知: ツールコールの自動回復 {attempt}/{MAX_TOOL_CALL_PARSE_RETRIES} 回目】"
-        f"{detail}。"
-        "大きなファイルは1回で書こうとせず、write_file で先頭部分を作成し、"
-        "残りを append=true で数回に分けて追記してください。その方法で作業を続行してください。"
+        f"{detail}。{same_note}"
+        f"{_escalation_guidance(level)}その方法で作業を続行してください。"
     )
 
 
-def _parse_error_tool_result(tool_name: str, parse_err: str, raw_args: str) -> ToolResult:
-    """ハーネス側でツール引数 JSON のパースに失敗したときの結果（モデルへの誘導付き）。"""
+def _parse_error_tool_result(
+    tool_name: str, parse_err: str, raw_args: str, *, level: int = 1
+) -> ToolResult:
+    """ハーネス側でツール引数 JSON のパースに失敗したときの結果（モデルへの誘導付き）。
+
+    level はターン内の破損累積回数に応じたエスカレーション段階で、
+    サーバー側 500 の回復フィードバックと同じ物差しで誘導を強める。
+    """
     guidance = ""
     if tool_name in ("write_file", "edit_file") or len(raw_args) > 4000:
+        trunc_note = ""
+        if _looks_like_truncation(parse_err):
+            trunc_note = "生成が途中で打ち切られた形跡があります。"
         guidance = (
             "\n（注意: ツールコールが長すぎると JSON が壊れます。"
-            "大きなファイルは write_file の append=true を使って数回に分けて書いてください）"
+            + trunc_note
+            + _escalation_guidance(level)
+            + "）"
         )
     return ToolResult(
         name=tool_name or "unknown",
@@ -347,10 +442,16 @@ class AgentRunner:
         step: int,
         tool_calls: list[dict[str, Any]],
         cancel_event: asyncio.Event | None,
+        turn_id: str = "",
+        failure_counter: list[int] | None = None,
     ) -> list[tuple[str, str, ToolResult]]:
         """
         Execute tool calls in parallel when enabled, with per-path locks for
         file mutations and a shared lock for shell commands to prevent races.
+
+        failure_counter はターン内のツールコール JSON 破損の累積カウンタ
+        （[int] の共有セル）。ハーネス側パース失敗もサーバー側 500 と同じ
+        物差しで数え、誘導文のエスカレーション段階を決める。
         """
         prepared: list[tuple[str, str, dict[str, Any], str | None, str]] = []
         for idx, tc in enumerate(tool_calls):
@@ -361,13 +462,34 @@ class AgentRunner:
             parsed_args, parse_err = _parse_tool_arguments(raw_args)
             prepared.append((call_id, tool_name, parsed_args, parse_err, raw_args))
 
+        def _make_parse_error_result(
+            tool_name: str, parse_err: str, raw_args: str
+        ) -> ToolResult:
+            level = 1
+            if failure_counter is not None:
+                failure_counter[0] += 1
+                level = min(failure_counter[0], 3)
+            logger.warning(
+                "tool-call parse failure (harness-side): turn=%s step=%s tool=%s "
+                "level=%s total=%s err=%s",
+                turn_id,
+                step,
+                tool_name,
+                level,
+                failure_counter[0] if failure_counter is not None else "?",
+                parse_err[:200],
+            )
+            return _parse_error_tool_result(
+                tool_name, parse_err, raw_args, level=level
+            )
+
         if not self.config.parallel_tool_calls or len(prepared) <= 1:
             results: list[tuple[str, str, ToolResult]] = []
             for call_id, tool_name, parsed_args, parse_err, raw_args in prepared:
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 if parse_err is not None:
-                    tr = _parse_error_tool_result(tool_name, parse_err, raw_args)
+                    tr = _make_parse_error_result(tool_name, parse_err, raw_args)
                 else:
                     tr = await execute_tool(
                         name=tool_name,
@@ -393,7 +515,7 @@ class AgentRunner:
                 return (
                     call_id,
                     tool_name,
-                    _parse_error_tool_result(tool_name, parse_err, raw_args),
+                    _make_parse_error_result(tool_name, parse_err, raw_args),
                 )
             if tool_name == "run_shell":
                 async with shell_lock:
@@ -508,6 +630,17 @@ class AgentRunner:
         total_prompt_ms = 0.0
         last_tps: float | None = None
         parse_retries = 0  # ツールコール JSON 破損の連続リトライ回数（成功でリセット）
+        # ターン内のツールコール JSON 破損の累積（ハーネス側＋サーバー側の合算）。
+        # エスカレーション段階と最終報告の集計に使う（[int] は _run_tool_batch と共有するセル）。
+        parse_failure_counter: list[int] = [0]
+        server_parse_failures_total = 0  # サーバー側 500（パース失敗）のターン累積
+        last_server_failure_column: int | None = None  # 同一箇所の再破損の検出用
+        retry_temperature: float | None = None  # 回復再生成時だけ temperature を上げる
+        # 生成予算ブーストの持ち越し。ツールコールが「打ち切り」で壊れた形跡が
+        # ある場合、次の生成では thinking を切り、max_tokens を倍増して再発を防ぐ
+        # （実測: reasoning が予算を食いツールコール本体が途中で切れていた）。
+        pending_boost = 0
+        boosted_generations = 0  # 予算ブーストを適用した生成の回数（報告用）
         # 検収ループの状態（成果物があるターンだけ最終報告の前に発動する）
         workspace_snapshot_before = snapshot_workspace(self.config.workspace_dir)
         verify_triggered = False
@@ -538,15 +671,31 @@ class AgentRunner:
                     step_t_first_tok: float | None = None
                     step_chunks = 0
                     last_live_emit = 0.0
+                    # この試行の生成予算: 破損が観測された後は thinking を切って
+                    # max_tokens を倍増し、ツールコール本体が予算切れで
+                    # 打ち切られる再発を防ぐ。
+                    boost = max(pending_boost, parse_retries)
+                    eff_max_tokens = (
+                        min(self.config.max_tokens * (2**boost), 32768)
+                        if boost
+                        else self.config.max_tokens
+                    )
+                    eff_thinking = False if boost else self.config.enable_thinking
+                    if boost:
+                        boosted_generations += 1
 
                     try:
                         async for ev in self.client.stream_chat_completion(
                             messages=messages,
                             tools=active_tools,
                             slot_id=self.config.slot_id,
-                            temperature=self.config.temperature,
-                            max_tokens=self.config.max_tokens,
-                            enable_thinking=self.config.enable_thinking,
+                            temperature=(
+                                retry_temperature
+                                if retry_temperature is not None
+                                else self.config.temperature
+                            ),
+                            max_tokens=eff_max_tokens,
+                            enable_thinking=eff_thinking,
                             parallel_tool_calls=self.config.parallel_tool_calls,
                             cache_prompt=(step > 1),
                             cancel_event=cancel_event,
@@ -611,12 +760,65 @@ class AgentRunner:
                         if not _is_tool_call_parse_error(exc):
                             raise
                         parse_retries += 1
+                        server_parse_failures_total += 1
+                        parse_failure_counter[0] += 1
+                        column = _parse_error_column(str(exc))
+                        same_column = (
+                            column
+                            if column is not None
+                            and column == last_server_failure_column
+                            else None
+                        )
+                        if column is not None:
+                            last_server_failure_column = column
                         if parse_retries > MAX_TOOL_CALL_PARSE_RETRIES:
-                            raise
+                            logger.error(
+                                "tool-call parse recovery exhausted: turn=%s step=%s "
+                                "attempts=%s total_failures=%s column=%s same_column=%s",
+                                turn_id,
+                                step,
+                                MAX_TOOL_CALL_PARSE_RETRIES,
+                                parse_failure_counter[0],
+                                column,
+                                same_column is not None,
+                            )
+                            raise RuntimeError(
+                                f"{exc}"
+                                f"（ツールコール JSON 破損の自動回復を "
+                                f"{MAX_TOOL_CALL_PARSE_RETRIES} 回試行しましたが、"
+                                "回復できませんでした）"
+                            ) from exc
+                        level = min(parse_failure_counter[0], 3)
+                        retry_temperature = _retry_temperature(
+                            self.config.temperature, parse_retries
+                        )
+                        truncated = _looks_like_truncation(str(exc))
+                        logger.warning(
+                            "tool-call parse recovery: turn=%s step=%s attempt=%s/%s "
+                            "level=%s total_failures=%s column=%s same_column=%s "
+                            "truncated=%s retry_temperature=%s next_boost=%s",
+                            turn_id,
+                            step,
+                            parse_retries,
+                            MAX_TOOL_CALL_PARSE_RETRIES,
+                            level,
+                            parse_failure_counter[0],
+                            column,
+                            same_column is not None,
+                            truncated,
+                            retry_temperature,
+                            max(pending_boost, parse_retries),
+                        )
                         messages.append(
                             {
                                 "role": "user",
-                                "content": _build_parse_failure_feedback(exc, attempt=parse_retries),
+                                "content": _build_parse_failure_feedback(
+                                    exc,
+                                    attempt=parse_retries,
+                                    level=level,
+                                    same_failure_column=same_column,
+                                    truncated=truncated,
+                                ),
                             }
                         )
                         yield {
@@ -632,6 +834,8 @@ class AgentRunner:
                     break
 
                 parse_retries = 0
+                retry_temperature = None
+                pending_boost = 0
 
                 if not step_tool_calls:
                     reply_text = step_content.strip()
@@ -777,7 +981,15 @@ class AgentRunner:
                     step=step,
                     tool_calls=step_tool_calls,
                     cancel_event=cancel_event,
+                    turn_id=turn_id,
+                    failure_counter=parse_failure_counter,
                 )
+                # ハーネス側で「打ち切り」形跡のあるパース失敗があったら、
+                # 次ステップの生成予算をブーストする（thinking を切り
+                # max_tokens を倍増させる）。
+                for _cid, _tname, _tr in batch_results:
+                    if not _tr.ok and _looks_like_truncation(_tr.summary):
+                        pending_boost = max(pending_boost, 1)
 
                 batch_images: list[tuple[str, str]] = []
                 for call_id, tool_name, tr in batch_results:
@@ -998,5 +1210,11 @@ class AgentRunner:
                 "rounds": verify_rounds_used,
                 "max_rounds": self.config.verify_max_rounds,
                 "status": verify_status,
+            },
+            "recovery": {
+                "parse_failures": parse_failure_counter[0],
+                "server_parse_failures": server_parse_failures_total,
+                "boosted_generations": boosted_generations,
+                "recovered": parse_failure_counter[0] > 0,
             },
         }
