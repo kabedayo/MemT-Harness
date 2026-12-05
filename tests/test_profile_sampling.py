@@ -7,7 +7,10 @@
   （雑談・創作。温度と反復抑制でループを崩す）
 - sampling_agent: ツール実行後のステップ・検収・回復再生成用（安定側）
 切替はステップ開始時点の状態（ツール実行済みか／検収中か）だけで判定する。
-上書きが無いプロファイルでは従来どおり全体設定だけで生成する。
+上書きが無いプロファイルではモード別の全体既定だけで生成する
+（会話用 temperature は全体既定 temperature_chat = 0.8、エージェント用は
+全体 temperature = 0.0。2026-12-05 ユーザー指示で会話用に既定の温度を
+付けるよう変更）。
 """
 from __future__ import annotations
 
@@ -34,11 +37,13 @@ def _cfg(
     global_temp: float = 0.0,
     chat: SamplingOverride | None = None,
     agent: SamplingOverride | None = None,
+    chat_temp: float = 0.8,
 ) -> HarnessConfig:
     return HarnessConfig(
         llama_server_url="http://mock",
         workspace_dir="/tmp",
         temperature=global_temp,
+        temperature_chat=chat_temp,
         active_profile_id="p1",
         model_profiles=[
             ModelProfile(id="p1", name="P1", sampling_chat=chat, sampling_agent=agent),
@@ -47,16 +52,31 @@ def _cfg(
     )
 
 
-def test_resolve_no_override_uses_global_only() -> None:
+def test_resolve_no_override_uses_mode_defaults() -> None:
     cfg = _cfg(global_temp=0.2)
-    for mode in (False, True):
-        params = resolve_sampling(cfg, agent_mode=mode)
-        assert params["temperature"] == 0.2
+    chat = resolve_sampling(cfg, agent_mode=False)
+    # 会話用は全体既定 temperature_chat（既定 0.8）。全体 temperature は使わない
+    assert chat["temperature"] == 0.8
+    agent = resolve_sampling(cfg, agent_mode=True)
+    # エージェント用は全体 temperature のまま（再現性のため）
+    assert agent["temperature"] == 0.2
+    for params in (chat, agent):
         assert params["top_p"] is None
         assert params["top_k"] is None
         assert params["repeat_penalty"] is None
         assert params["presence_penalty"] is None
         assert params["frequency_penalty"] is None
+
+
+def test_resolve_chat_default_temperature_is_configurable() -> None:
+    cfg = _cfg(global_temp=0.0, chat_temp=0.5)
+    assert resolve_sampling(cfg, agent_mode=False)["temperature"] == 0.5
+    assert resolve_sampling(cfg, agent_mode=True)["temperature"] == 0.0
+
+
+def test_resolve_chat_override_beats_chat_default() -> None:
+    cfg = _cfg(chat_temp=0.8, chat=SamplingOverride(temperature=0.85))
+    assert resolve_sampling(cfg, agent_mode=False)["temperature"] == 0.85
 
 
 def test_resolve_chat_and_agent_are_independent() -> None:
@@ -74,10 +94,14 @@ def test_resolve_chat_and_agent_are_independent() -> None:
 
 
 def test_resolve_partial_override_keeps_other_keys_unset() -> None:
-    cfg = _cfg(global_temp=0.3, chat=SamplingOverride(repeat_penalty=1.2))
+    cfg = _cfg(global_temp=0.3, chat_temp=0.3, chat=SamplingOverride(repeat_penalty=1.2))
     chat = resolve_sampling(cfg, agent_mode=False)
+    # temperature は会話用の全体既定（temperature_chat）から来る
     assert chat["temperature"] == 0.3
     assert chat["repeat_penalty"] == 1.2
+    agent = resolve_sampling(cfg, agent_mode=True)
+    assert agent["temperature"] == 0.3
+    assert agent["repeat_penalty"] is None
 
 
 def test_upsert_roundtrips_sampling(tmp_path: Path) -> None:
@@ -219,6 +243,24 @@ async def test_chat_turn_uses_chat_sampling(tmp_path: Path) -> None:
     assert call["top_p"] == 0.95
     modes = [e.get("sampling_mode") for e in events if e.get("type") == "phase" and e.get("phase") == "thinking"]
     assert modes == ["chat"]
+
+
+@pytest.mark.asyncio
+async def test_default_profile_uses_mode_default_temperatures(tmp_path: Path) -> None:
+    # プロファイル上書きが無い場合の既定: 会話ステップは temperature_chat
+    # （0.8）、ツール実行後のステップは全体 temperature（0.0）。
+    cfg = _cfg(global_temp=0.0)
+    cfg.workspace_dir = str(tmp_path)
+    cfg.auto_commit = False
+    client = _SamplingRecordingClient(tool_first=True)
+    runner = AgentRunner(client=client, config=cfg)  # type: ignore[arg-type]
+    events = [ev async for ev in runner.run_turn(user_text="demo.txt を作って")]
+    assert len(client.calls) == 3
+    assert client.calls[0]["temperature"] == 0.8
+    for call in client.calls[1:]:
+        assert call["temperature"] == 0.0
+    modes = [e.get("sampling_mode") for e in events if e.get("type") == "phase" and e.get("phase") == "thinking"]
+    assert modes == ["chat", "agent", "agent"]
 
 
 @pytest.mark.asyncio

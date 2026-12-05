@@ -166,6 +166,13 @@ class HarnessConfig(BaseModel):
     commit_mode: Literal["template", "model_summary"] = "template"
     enable_thinking: bool = False
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    # 会話用（そのターンでツールをまだ実行していないステップ）の全体既定
+    # temperature。会話・創作では適度な温度が要るため 0.8 を既定にする
+    # （2026-12-05 ユーザー指示: Uncensored に関わらず会話用には
+    # temperature を付けた方が良い）。エージェント用は上の temperature
+    # （既定 0.0）のまま再現性を保つ。プロファイルの sampling_chat が
+    # あればそちらが優先される（agent.resolve_sampling 参照）。
+    temperature_chat: float = Field(default=0.8, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=64, le=131072)
     max_steps: int = Field(default=15, ge=1, le=100)
     # 検収ループの最大周回数（成果物があるターンで、報告前に依頼と成果物を照合する回数）。0 = 無制限
@@ -207,6 +214,7 @@ class ConfigUpdate(BaseModel):
     commit_mode: Literal["template", "model_summary"] | None = None
     enable_thinking: bool | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    temperature_chat: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=64, le=131072)
     max_steps: int | None = Field(default=None, ge=1, le=100)
     verify_max_rounds: int | None = Field(default=None, ge=0, le=99)

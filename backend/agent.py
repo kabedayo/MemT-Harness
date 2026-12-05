@@ -158,7 +158,9 @@ SAMPLING_PARAM_KEYS = (
 def resolve_sampling(config: HarnessConfig, *, agent_mode: bool) -> dict[str, Any]:
     """生成時の実効サンプリングパラメータを決める（会話用／エージェント用）。
 
-    土台は全体設定（temperature のみ。残りは None = llama-server 既定）。
+    土台はモード別の全体既定（temperature のみ。会話用 =
+    temperature_chat 既定 0.8、エージェント用 = temperature 既定 0.0。
+    残りの項目は None = llama-server 既定）。
     アクティブプロファイルに sampling_chat / sampling_agent の上書きがあれば、
     モードに対応する側の「None でない項目」だけを上書きする。
     会話用 = そのターンでツールをまだ実行していないステップ（雑談・創作）。
@@ -166,7 +168,7 @@ def resolve_sampling(config: HarnessConfig, *, agent_mode: bool) -> dict[str, An
     どちらのモードでも上書きが無ければ従来どおり全体設定だけで生成する。
     """
     params: dict[str, Any] = {key: None for key in SAMPLING_PARAM_KEYS}
-    params["temperature"] = config.temperature
+    params["temperature"] = config.temperature if agent_mode else config.temperature_chat
     profile = config.get_active_profile()
     override = None
     if profile is not None:

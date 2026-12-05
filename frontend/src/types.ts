@@ -142,6 +142,7 @@ export interface HarnessConfig {
   commit_mode: "template" | "model_summary";
   enable_thinking: boolean;
   temperature: number;
+  temperature_chat: number;
   max_tokens: number;
   max_steps: number;
   verify_max_rounds: number;

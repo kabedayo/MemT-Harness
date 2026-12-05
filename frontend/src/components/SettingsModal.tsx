@@ -200,6 +200,7 @@ export function SettingsModal({
       } else {
         await onSaveConfig({
           temperature: Number(draft.temperature),
+          temperature_chat: Number(draft.temperature_chat ?? 0.8),
           max_tokens: Number(draft.max_tokens),
           max_steps: Number(draft.max_steps),
           verify_max_rounds: Number(draft.verify_max_rounds ?? 2),
@@ -445,7 +446,7 @@ export function SettingsModal({
               </div>
 
               <div className="field-group">
-                <span className="field-label">Temperature (0.0〜2.0)</span>
+                <span className="field-label">Temperature（エージェント用）(0.0〜2.0)</span>
                 <input
                   type="number"
                   min={0}
@@ -454,6 +455,19 @@ export function SettingsModal({
                   className="text-input mono"
                   value={draft.temperature}
                   onChange={(e) => setDraft((c) => ({ ...c, temperature: Number(e.target.value) }))}
+                />
+              </div>
+
+              <div className="field-group">
+                <span className="field-label">Temperature（会話用）(0.0〜2.0)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={2}
+                  step={0.1}
+                  className="text-input mono"
+                  value={draft.temperature_chat ?? 0.8}
+                  onChange={(e) => setDraft((c) => ({ ...c, temperature_chat: Number(e.target.value) }))}
                 />
               </div>
 
