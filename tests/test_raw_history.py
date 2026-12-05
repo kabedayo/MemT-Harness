@@ -106,3 +106,31 @@ def test_build_conversation_history_image_only_user_turn() -> None:
     assert build_conversation_history(rec) == [
         {"user": "（画像を添付しました）", "assistant": "画像を確認しました。"}
     ]
+
+
+def test_build_conversation_history_falls_back_to_segments() -> None:
+    # 保存タイミングの競合で text が空でも、segments に本文があれば拾う
+    rec = _rec(
+        [
+            {"role": "user", "text": "読んで"},
+            {
+                "role": "assistant",
+                "text": "",
+                "segments": [
+                    {"step": 1, "text": "", "reasoning": "", "tools": []},
+                    {
+                        "step": 2,
+                        "text": "読みました。要点は3つです。",
+                        "reasoning": "",
+                        "tools": [],
+                    },
+                ],
+            },
+            {"role": "user", "text": "1番目は？"},
+            {"role": "assistant", "text": "1番目は触手による性的行為です。"},
+        ]
+    )
+    assert build_conversation_history(rec) == [
+        {"user": "読んで", "assistant": "読みました。要点は3つです。"},
+        {"user": "1番目は？", "assistant": "1番目は触手による性的行為です。"},
+    ]

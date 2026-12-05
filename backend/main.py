@@ -82,6 +82,26 @@ class MemoryActivateRequest(BaseModel):
     restart_server: bool = True
 
 
+def _turn_body_text(turn: Any) -> str:
+    """ターンの本文。`text` が空なら `segments` の本文を連結して補う。
+
+    フロント側の保存タイミングによっては、完了ターンの `text`（turn_complete
+    で入る最終応答）が空のまま保存され、本文が `segments` 側にだけ残る
+    ことがある。その場合でも履歴から落とさないためのフォールバック。
+    """
+    text = str(turn.get("text") or "").strip()
+    if text:
+        return text
+    segs = turn.get("segments")
+    if isinstance(segs, list):
+        joined = "".join(
+            str(seg.get("text") or "") for seg in segs if isinstance(seg, dict)
+        ).strip()
+        if joined:
+            return joined
+    return ""
+
+
 def build_conversation_history(rec: Any) -> list[dict[str, str]]:
     """セッション記録の turns から、生の会話履歴（完了ターンのペア）を作る。
 
@@ -94,7 +114,7 @@ def build_conversation_history(rec: Any) -> list[dict[str, str]]:
     pending_user: str | None = None
     for turn in getattr(rec, "turns", None) or []:
         role = str(turn.get("role") or "")
-        text = str(turn.get("text") or "").strip()
+        text = _turn_body_text(turn)
         if role == "user":
             if not text and turn.get("images"):
                 text = "（画像を添付しました）"

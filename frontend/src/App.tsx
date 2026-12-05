@@ -526,11 +526,15 @@ export function App() {
     abortCtrlRef.current = ctrl;
 
     const patchAssistant = (updater: (cur: ChatTurn) => ChatTurn) => {
-      setTurns((prev) => {
-        const updated = prev.map((t) => (t.id === assistantId ? updater(t) : t));
-        turnsRef.current = updated;
-        return updated;
-      });
+      // turnsRef は finally のセッション保存が参照するため、React の
+      // 再描画（setTurns の updater 実行）を待たず同期的に最新化する。
+      // updater 経由だけだと、保存時点で turn_complete の反映（text や
+      // stats）が未適用のまま保存されることがある。
+      const updated = turnsRef.current.map((t) =>
+        t.id === assistantId ? updater(t) : t
+      );
+      turnsRef.current = updated;
+      setTurns(updated);
     };
 
     try {
