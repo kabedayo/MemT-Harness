@@ -180,6 +180,119 @@ _KNOWN_TOOL_NAMES = ("write_file", "edit_file", "read_file", "view_image", "run_
 logger = logging.getLogger(__name__)
 
 
+# --- 会話履歴（同一セッション内の生履歴） -------------------------------------
+# 同一セッション内では、ターン要約ではなく実際の会話履歴（ユーザー発言と
+# アシスタント応答の本文）をそのまま messages に載せる（2026-12-05 ユーザー
+# 指示で要約方式を廃止）。チャットを跨いだ持ち越しは MemT の仕事であり、
+# ここには混ぜない。圧縮は履歴が長大化した時の安全弁としてのみ働く。
+# 予算は 256k コンテキスト前提の概算（1文字≒1トークン＋メッセージ overhead
+# で保守的に見積もる）。システムプロンプト・ツール定義・ツール結果・生成の
+# ために残りを空けてある。
+HISTORY_TOKEN_BUDGET = 150_000  # 履歴全体の上限（概算トークン）
+HISTORY_RECENT_RAW_BUDGET = 100_000  # 圧縮時に生のまま残す直近分の上限
+HISTORY_DIGEST_BUDGET = 24_000  # 圧縮ダイジェスト自体の上限
+HISTORY_DIGEST_EXCERPT_CHARS = 160  # ダイジェスト1発言あたりの抜粋長
+
+
+def _estimate_history_tokens(text: str) -> int:
+    """履歴トークン数の保守的な概算（文字数＋メッセージ overhead）。"""
+    return len(text) + 4
+
+
+def _digest_excerpt(text: str) -> str:
+    flat = " ".join((text or "").split())
+    if len(flat) > HISTORY_DIGEST_EXCERPT_CHARS:
+        return flat[:HISTORY_DIGEST_EXCERPT_CHARS] + "…"
+    return flat
+
+
+def build_history_messages(
+    conversation_history: list[dict[str, str]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """生履歴（完了ターンの user/assistant ペア）から messages と内訳を作る。
+
+    通常は全ターンを生のまま載せる。概算が HISTORY_TOKEN_BUDGET を超えた
+    場合のみ、古いターンを抜粋ダイジェスト（system メッセージ）へ圧縮し、
+    直近ターンを生のまま残す。圧縮の発動は戻り値の info とログで分かる。
+    """
+    pairs: list[tuple[str, str]] = []
+    for prev in conversation_history or []:
+        u = (prev.get("user") or "").strip()
+        a = (prev.get("assistant") or "").strip()
+        if u and a:
+            pairs.append((u, a))
+    info: dict[str, Any] = {
+        "turns_total": len(pairs),
+        "turns_raw": len(pairs),
+        "turns_compressed": 0,
+        "turns_omitted": 0,
+        "est_tokens": 0,
+        "compressed": False,
+    }
+    if not pairs:
+        return [], info
+
+    pair_costs = [_estimate_history_tokens(u) + _estimate_history_tokens(a) for u, a in pairs]
+    total = sum(pair_costs)
+    info["est_tokens"] = total
+    if total <= HISTORY_TOKEN_BUDGET:
+        msgs: list[dict[str, Any]] = []
+        for u, a in pairs:
+            msgs.append({"role": "user", "content": u})
+            msgs.append({"role": "assistant", "content": a})
+        return msgs, info
+
+    # 安全弁: 直近ターンを生で残し、それより古い分をダイジェストへ圧縮する
+    raw_start = len(pairs)
+    acc = 0
+    while raw_start > 0:
+        cost = pair_costs[raw_start - 1]
+        if raw_start < len(pairs) and acc + cost > HISTORY_RECENT_RAW_BUDGET:
+            break
+        acc += cost
+        raw_start -= 1
+    older = pairs[:raw_start]
+    digest_lines: list[str] = []
+    digest_cost = 0
+    omitted = 0
+    for idx, (u, a) in enumerate(older, start=1):
+        line = f"{idx}. ユーザー: {_digest_excerpt(u)} / アシスタント: {_digest_excerpt(a)}"
+        cost = _estimate_history_tokens(line)
+        if digest_cost + cost > HISTORY_DIGEST_BUDGET:
+            omitted = len(older) - (idx - 1)
+            break
+        digest_lines.append(line)
+        digest_cost += cost
+    info.update(
+        {
+            "turns_raw": len(pairs) - raw_start,
+            "turns_compressed": len(digest_lines),
+            "turns_omitted": omitted,
+            "est_tokens": acc + digest_cost,
+            "compressed": True,
+        }
+    )
+    logger.warning(
+        "会話履歴を圧縮しました: 全 %d ターン中、古い %d ターンをダイジェスト化（省略 %d ターン）、直近 %d ターンは生履歴",
+        info["turns_total"],
+        info["turns_compressed"],
+        omitted,
+        info["turns_raw"],
+    )
+    digest_text = (
+        "【過去の会話（古い部分は圧縮済み）】\n"
+        "このセッションの会話履歴のうち、古いターンは以下のダイジェストに圧縮されています。"
+        "この後に続くターンは圧縮されていない実際の会話です。\n" + "\n".join(digest_lines)
+    )
+    if omitted:
+        digest_text += f"\n（さらに古い {omitted} ターンは省略されました）"
+    msgs = [{"role": "system", "content": digest_text}]
+    for u, a in pairs[raw_start:]:
+        msgs.append({"role": "user", "content": u})
+        msgs.append({"role": "assistant", "content": a})
+    return msgs, info
+
+
 def _is_tool_call_parse_error(exc: BaseException) -> bool:
     """llama-server のツールコール引数 JSON パース失敗エラーかどうかを判定する。"""
     return _TOOL_CALL_PARSE_ERROR_MARKER in str(exc).lower()
@@ -874,6 +987,7 @@ class AgentRunner:
         user_text: str,
         images: list[str] | None = None,
         recent_history: list[dict[str, str]] | None = None,
+        conversation_history: list[dict[str, str]] | None = None,
         cancel_event: asyncio.Event | None = None,
         handover_summary: str | None = None,
         memt_read: bool | None = None,
@@ -943,13 +1057,11 @@ class AgentRunner:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
         ]
-        if self.config.recent_turns_window > 0 and recent_history:
-            for prev in recent_history[-self.config.recent_turns_window :]:
-                u = (prev.get("user") or "").strip()
-                a = (prev.get("assistant") or "").strip()
-                if u and a:
-                    messages.append({"role": "user", "content": u})
-                    messages.append({"role": "assistant", "content": a})
+        # 同一セッション内の文脈は生履歴で保持する（要約で代用しない）。
+        # recent_history（ターン要約）は互換のため受け取るが、文脈構築には
+        # 使わない（要約は MemT commit と話題ゲート専用）。
+        history_messages, history_info = build_history_messages(conversation_history)
+        messages.extend(history_messages)
         messages.append({"role": "user", "content": user_content})
 
         active_tools = get_openai_tools(planning_mode=self.config.planning_mode)
@@ -1691,6 +1803,7 @@ class AgentRunner:
                 "reason": gate_reason,
                 "flipped": gate_flipped,
             },
+            "history": history_info,
             "verification": {
                 "triggered": verify_triggered,
                 "rounds": verify_rounds_used,

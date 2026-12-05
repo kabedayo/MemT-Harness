@@ -135,7 +135,7 @@ async def test_image_rejected_cleanly_without_vision(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_workspace_tree_and_recent_turns_window(tmp_path: Path) -> None:
+async def test_workspace_tree_and_raw_conversation_history(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<h1>Game</h1>", encoding="utf-8")
     (tmp_path / "game.js").write_text("console.log('ok')", encoding="utf-8")
 
@@ -144,13 +144,17 @@ async def test_workspace_tree_and_recent_turns_window(tmp_path: Path) -> None:
         llama_server_url="http://mock",
         workspace_dir=str(tmp_path),
         include_workspace_tree=True,
-        recent_turns_window=2,
     )
     runner = AgentRunner(client=client, config=cfg)  # type: ignore[arg-type]
     history = [
         {"user": "避けゲーを作って", "assistant": "index.html と game.js を作成しました。"},
     ]
-    _ = [ev async for ev in runner.run_turn(user_text="自機を速くして", recent_history=history)]
+    events = [
+        ev
+        async for ev in runner.run_turn(
+            user_text="自機を速くして", conversation_history=history
+        )
+    ]
 
     sent_msgs = client.chat_calls[0]["messages"]
     assert "index.html" in sent_msgs[0]["content"]
@@ -158,17 +162,33 @@ async def test_workspace_tree_and_recent_turns_window(tmp_path: Path) -> None:
     assert sent_msgs[1] == {"role": "user", "content": "避けゲーを作って"}
     assert sent_msgs[2] == {"role": "assistant", "content": "index.html と game.js を作成しました。"}
     assert sent_msgs[3] == {"role": "user", "content": "自機を速くして"}
+    complete = [ev for ev in events if ev["type"] == "turn_complete"][0]
+    assert complete["history"]["turns_total"] == 1
+    assert complete["history"]["compressed"] is False
 
-    # When recent_turns_window == 0 (pure MemT mode), history is omitted
+    # recent_turns_window は廃止済み: 0 でも生履歴は省略されない
     client2 = FakeLlamaClient()
-    cfg_pure = HarnessConfig(
+    cfg_zero = HarnessConfig(
         llama_server_url="http://mock",
         workspace_dir=str(tmp_path),
         recent_turns_window=0,
     )
-    runner2 = AgentRunner(client=client2, config=cfg_pure)  # type: ignore[arg-type]
-    _ = [ev async for ev in runner2.run_turn(user_text="自機を速くして", recent_history=history)]
-    assert len(client2.chat_calls[0]["messages"]) == 2
+    runner2 = AgentRunner(client=client2, config=cfg_zero)  # type: ignore[arg-type]
+    _ = [
+        ev
+        async for ev in runner2.run_turn(
+            user_text="自機を速くして", conversation_history=history
+        )
+    ]
+    sent2 = client2.chat_calls[0]["messages"]
+    assert {"role": "user", "content": "避けゲーを作って"} in sent2
+    assert {"role": "assistant", "content": "index.html と game.js を作成しました。"} in sent2
+
+    # 要約 (recent_history) だけでは文脈は作られない（生履歴が正）
+    client3 = FakeLlamaClient()
+    runner3 = AgentRunner(client=client3, config=cfg)  # type: ignore[arg-type]
+    _ = [ev async for ev in runner3.run_turn(user_text="自機を速くして", recent_history=history)]
+    assert len(client3.chat_calls[0]["messages"]) == 2
 
 
 # --- ツールコール JSON 破損からの自動回復 -------------------------------------

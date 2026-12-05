@@ -161,6 +161,8 @@ class HarnessConfig(BaseModel):
     view_image_extra_read_dirs: list[str] = Field(default_factory=lambda: ["/tmp"])
     include_ledger_in_system: bool = True
     include_workspace_tree: bool = True
+    # 廃止（2026-12-05）: 会話履歴は要約件数ではなく生履歴を常に渡す方式に
+    # なったため未使用。既存 config の読み込み互換のためにだけ残す。
     recent_turns_window: int = Field(default=2, ge=0, le=10)
     commit_max_chars: int = Field(default=480, ge=120, le=4000)
     server_launch: ServerLaunchConfig = Field(default_factory=ServerLaunchConfig)

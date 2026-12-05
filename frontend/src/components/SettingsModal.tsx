@@ -482,25 +482,6 @@ export function SettingsModal({
 
               <div className="field-group" style={{ gridColumn: "1 / -1" }}>
                 <span className="field-label">
-                  <span>直近ターンの要約補助 (recent_turns_window)</span>
-                  <span>0 = 純粋 MemT 検証モード / 2〜4 = 連続開発・ゲーム改造向け</span>
-                </span>
-                <div className="preset-row">
-                  {[0, 1, 2, 4, 6].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      className={`btn sm ${draft.recent_turns_window === n ? "primary" : ""}`}
-                      onClick={() => setDraft((c) => ({ ...c, recent_turns_window: n }))}
-                    >
-                      {n === 0 ? "0 (純粋MemT)" : `${n}ターン`}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="field-group" style={{ gridColumn: "1 / -1" }}>
-                <span className="field-label">
                   <span>view_image の追加読み取り許可フォルダ</span>
                   <span>画像の読み取り（view_image）だけを緩和します。1行に1パス。書き込み・read_file はワークスペース内のみのままです</span>
                 </span>

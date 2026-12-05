@@ -82,6 +82,30 @@ class MemoryActivateRequest(BaseModel):
     restart_server: bool = True
 
 
+def build_conversation_history(rec: Any) -> list[dict[str, str]]:
+    """セッション記録の turns から、生の会話履歴（完了ターンのペア）を作る。
+
+    同一セッション内の文脈保持はこの生履歴が担う（ターン要約で代用しない）。
+    応答が無いユーザー発言（中断されたターン等）と、本文が空の応答は
+    履歴に含めない。画像のみの発言は添付した旨だけを残す（画像データ
+    自体は再送しない）。
+    """
+    pairs: list[dict[str, str]] = []
+    pending_user: str | None = None
+    for turn in getattr(rec, "turns", None) or []:
+        role = str(turn.get("role") or "")
+        text = str(turn.get("text") or "").strip()
+        if role == "user":
+            if not text and turn.get("images"):
+                text = "（画像を添付しました）"
+            pending_user = text or None
+        elif role == "assistant":
+            if pending_user and text:
+                pairs.append({"user": pending_user, "assistant": text})
+            pending_user = None
+    return pairs
+
+
 def create_app(
     config_manager: ConfigManager | None = None,
     session_store: SessionStore | None = None,
@@ -819,18 +843,24 @@ def create_app(
                         pass
                 # セッションに紐づく引き継ぎ要約があれば、最初の推論から差し込む
                 handover_summary: str | None = None
+                # 同一セッション内の文脈は、セッション記録に残っている生の
+                # 会話履歴が担う（ターン要約で代用しない）
+                conversation_history: list[dict[str, str]] = []
                 if req.session_id:
                     try:
                         rec = sessions.get(req.session_id)
                     except Exception:
                         rec = None
-                    if rec is not None and (rec.handover_summary or "").strip():
-                        handover_summary = rec.handover_summary
+                    if rec is not None:
+                        if (rec.handover_summary or "").strip():
+                            handover_summary = rec.handover_summary
+                        conversation_history = build_conversation_history(rec)
                 try:
                     async for event in runner.run_turn(
                         user_text=req.message,
                         images=req.images,
                         recent_history=list(recent_turns),
+                        conversation_history=conversation_history,
                         cancel_event=cancel_event,
                         handover_summary=handover_summary,
                         memt_read=memt_read_arg,
