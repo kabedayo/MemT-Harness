@@ -82,6 +82,11 @@ class IncidentClient:
         tools: list[dict[str, Any]] | None,
         slot_id: int,
         temperature: float = 0.0,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
+        presence_penalty: float | None = None,
+        frequency_penalty: float | None = None,
         max_tokens: int = 2048,
         enable_thinking: bool = False,
         parallel_tool_calls: bool = True,
@@ -213,9 +218,11 @@ async def test_recovery_raises_temperature_and_escalates(
         events = [ev async for ev in runner.run_turn(user_text="スクリプトを再開して")]
 
     assert not [e for e in events if e["type"] == "error"]
-    # step4: 初回(0.0) → リトライ1(>0) → リトライ2(さらに高い)
+    # step4: 初回(0.3) → リトライ1(>0) → リトライ2(さらに高い)。
+    # config で temperature=0.0 を指定しても、エージェント用には下限 0.3 が
+    # 適用される（2026-12-06 仕様: エージェント用を 0.0 に落とさない）。
     temps = client.temperatures
-    assert temps[3] == 0.0
+    assert temps[3] == 0.3
     assert temps[4] > temps[3]
     assert temps[5] > temps[4]
 

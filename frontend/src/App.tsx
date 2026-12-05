@@ -563,6 +563,17 @@ export function App() {
                 { step: nextStep, text: "", reasoning: "", tools: [] },
               ],
             }));
+          } else if (type === "step_reset") {
+            // バックエンドが同じステップを再生成する（反復ループ回復等）。
+            // ストリーミング済みの本文・思考を消してから受け直す。
+            const stepNo = Number(ev.step || 1);
+            patchAssistant((cur) => {
+              const segs = [...(cur.segments || [])];
+              const idx = segs.findIndex((s) => s.step === stepNo);
+              if (idx === -1) return cur;
+              segs[idx] = { ...segs[idx], text: "", reasoning: "" };
+              return { ...cur, segments: segs };
+            });
           } else if (type === "token" || type === "reasoning") {
             const step = Number(ev.step || 1);
             const delta = String(ev.text || "");

@@ -7,10 +7,15 @@
   （雑談・創作。温度と反復抑制でループを崩す）
 - sampling_agent: ツール実行後のステップ・検収・回復再生成用（安定側）
 切替はステップ開始時点の状態（ツール実行済みか／検収中か）だけで判定する。
+2026-12-06 追加: エージェント用は土台に repeat_penalty=1.1 を敷く
+（web_fetch 後の回答ステップが temperature=0.0 の greedy 反復ループに
+陥った実事象への対策）。さらに同日、エージェント用 temperature の
+0.0 は廃止され、下限 0.3 が resolve_sampling で保証されるように
+なった（ループ回避をツールコールの安定より優先するユーザー指示）。
 上書きが無いプロファイルではモード別の全体既定だけで生成する
 （会話用 temperature は全体既定 temperature_chat = 0.8、エージェント用は
-全体 temperature = 0.0。2026-12-05 ユーザー指示で会話用に既定の温度を
-付けるよう変更）。
+全体 temperature に下限 0.3。2026-12-05 ユーザー指示で会話用に既定の
+温度を付けるよう変更）。
 """
 from __future__ import annotations
 
@@ -58,20 +63,24 @@ def test_resolve_no_override_uses_mode_defaults() -> None:
     # 会話用は全体既定 temperature_chat（既定 0.8）。全体 temperature は使わない
     assert chat["temperature"] == 0.8
     agent = resolve_sampling(cfg, agent_mode=True)
-    # エージェント用は全体 temperature のまま（再現性のため）
-    assert agent["temperature"] == 0.2
+    # エージェント用は全体 temperature に下限 0.3 が適用される（0.2 → 0.3）
+    assert agent["temperature"] == 0.3
     for params in (chat, agent):
         assert params["top_p"] is None
         assert params["top_k"] is None
-        assert params["repeat_penalty"] is None
         assert params["presence_penalty"] is None
         assert params["frequency_penalty"] is None
+    # 会話用は反復抑制なし（温度で崩す）。エージェント用は土台に
+    # repeat_penalty=1.1 が敷かれる（greedy 反復ループ対策）
+    assert chat["repeat_penalty"] is None
+    assert agent["repeat_penalty"] == 1.1
 
 
 def test_resolve_chat_default_temperature_is_configurable() -> None:
     cfg = _cfg(global_temp=0.0, chat_temp=0.5)
     assert resolve_sampling(cfg, agent_mode=False)["temperature"] == 0.5
-    assert resolve_sampling(cfg, agent_mode=True)["temperature"] == 0.0
+    # エージェント用は全体 temperature=0.0 でも下限 0.3 が適用される
+    assert resolve_sampling(cfg, agent_mode=True)["temperature"] == 0.3
 
 
 def test_resolve_chat_override_beats_chat_default() -> None:
@@ -89,8 +98,15 @@ def test_resolve_chat_and_agent_are_independent() -> None:
     assert chat["temperature"] == 0.85
     assert chat["repeat_penalty"] == 1.13
     agent = resolve_sampling(cfg, agent_mode=True)
-    assert agent["temperature"] == 0.0
-    assert agent["repeat_penalty"] is None
+    # プロファイル上書きで 0.0 を指定しても下限 0.3 が適用される（仕様）
+    assert agent["temperature"] == 0.3
+    # エージェント側に repeat_penalty の上書きが無いので土台の 1.1 が残る
+    assert agent["repeat_penalty"] == 1.1
+
+
+def test_resolve_agent_repeat_penalty_override_wins() -> None:
+    cfg = _cfg(agent=SamplingOverride(repeat_penalty=1.25))
+    assert resolve_sampling(cfg, agent_mode=True)["repeat_penalty"] == 1.25
 
 
 def test_resolve_partial_override_keeps_other_keys_unset() -> None:
@@ -101,7 +117,8 @@ def test_resolve_partial_override_keeps_other_keys_unset() -> None:
     assert chat["repeat_penalty"] == 1.2
     agent = resolve_sampling(cfg, agent_mode=True)
     assert agent["temperature"] == 0.3
-    assert agent["repeat_penalty"] is None
+    # 会話側の上書きは漏れず、エージェント用の土台 1.1 が効く
+    assert agent["repeat_penalty"] == 1.1
 
 
 def test_upsert_roundtrips_sampling(tmp_path: Path) -> None:
@@ -248,7 +265,7 @@ async def test_chat_turn_uses_chat_sampling(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_default_profile_uses_mode_default_temperatures(tmp_path: Path) -> None:
     # プロファイル上書きが無い場合の既定: 会話ステップは temperature_chat
-    # （0.8）、ツール実行後のステップは全体 temperature（0.0）。
+    # （0.8）、ツール実行後のステップは全体 temperature に下限 0.3。
     cfg = _cfg(global_temp=0.0)
     cfg.workspace_dir = str(tmp_path)
     cfg.auto_commit = False
@@ -258,7 +275,7 @@ async def test_default_profile_uses_mode_default_temperatures(tmp_path: Path) ->
     assert len(client.calls) == 3
     assert client.calls[0]["temperature"] == 0.8
     for call in client.calls[1:]:
-        assert call["temperature"] == 0.0
+        assert call["temperature"] == 0.3
     modes = [e.get("sampling_mode") for e in events if e.get("type") == "phase" and e.get("phase") == "thinking"]
     assert modes == ["chat", "agent", "agent"]
 
@@ -274,8 +291,10 @@ async def test_tool_turn_switches_to_agent_sampling(tmp_path: Path) -> None:
     assert first["temperature"] == 0.85
     assert first["repeat_penalty"] == 1.13
     for call in rest:
-        assert call["temperature"] == 0.0
-        assert call["repeat_penalty"] is None
+        # 上書きは 0.0 指定でも下限 0.3 が適用される
+        assert call["temperature"] == 0.3
+        # エージェント用の土台 repeat_penalty（1.1）が送られる
+        assert call["repeat_penalty"] == 1.1
         assert call["top_p"] is None
     modes = [e.get("sampling_mode") for e in events if e.get("type") == "phase" and e.get("phase") == "thinking"]
     assert modes == ["chat", "agent", "agent"]

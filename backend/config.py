@@ -98,6 +98,8 @@ class ModelProfile(BaseModel):
     # sampling_chat: そのターンでツールをまだ実行していないステップ用
     #   （雑談・創作など。長文生成の同一文ループ対策に温度と反復抑制を使う）。
     # sampling_agent: ツール実行後のステップ・検収・回復再生成用（安定側）。
+    #   エージェント用は土台に repeat_penalty=1.1 が敷かれる（agent.py の
+    #   AGENT_BASE_REPEAT_PENALTY。本文の greedy 反復ループ対策）。
     # None = その系統の上書きなし。項目ごとの None は「その項目は上書きしない」。
     # 切替判定は agent.resolve_sampling と run_turn 側で行う。
     sampling_chat: SamplingOverride | None = None
@@ -165,12 +167,16 @@ class HarnessConfig(BaseModel):
     auto_commit: bool = True
     commit_mode: Literal["template", "model_summary"] = "template"
     enable_thinking: bool = False
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    # エージェント用（ツール実行後のステップ・検収・回復）の全体既定
+    # temperature。0.0 の決定論生成は本文の反復ループに陥るため既定は
+    # 0.3 とし、resolve_sampling でも下限 0.3 を保証する（2026-12-06
+    # ユーザー指示: エージェント側も極端な値はやめ、ループしないことを
+    # ツールコールの安定より優先する）。
+    temperature: float = Field(default=0.3, ge=0.0, le=2.0)
     # 会話用（そのターンでツールをまだ実行していないステップ）の全体既定
     # temperature。会話・創作では適度な温度が要るため 0.8 を既定にする
     # （2026-12-05 ユーザー指示: Uncensored に関わらず会話用には
-    # temperature を付けた方が良い）。エージェント用は上の temperature
-    # （既定 0.0）のまま再現性を保つ。プロファイルの sampling_chat が
+    # temperature を付けた方が良い）。プロファイルの sampling_chat が
     # あればそちらが優先される（agent.resolve_sampling 参照）。
     temperature_chat: float = Field(default=0.8, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=64, le=131072)

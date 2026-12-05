@@ -155,20 +155,36 @@ SAMPLING_PARAM_KEYS = (
 )
 
 
+# エージェント用の土台 repeat_penalty。低温度の決定論寄り生成は
+# 本文の同一フレーズ反復に陥りやすいため、控えめな反復抑制を既定で敷く
+# （2026-12-06 実事象への対策）。
+AGENT_BASE_REPEAT_PENALTY = 1.1
+# エージェント用 temperature の下限。0.0 のような極端な既定値は廃止し、
+# ツールコールの安定より「絶対にループしない」を優先する
+# （2026-12-06 ユーザー指示）。0.3 は、構造トークン（JSON の括弧・
+# キー名等）の最尤選択がほぼ揺らがない範囲で、greedy な吸着を崩せる
+# 下限として選んだ。既存のツールコール破損回復の温度エスカレーション
+# （_retry_temperature: 0.3 + 0.2 * attempt を下限とする）とも整合する。
+AGENT_BASE_TEMPERATURE = 0.3
+
+
 def resolve_sampling(config: HarnessConfig, *, agent_mode: bool) -> dict[str, Any]:
     """生成時の実効サンプリングパラメータを決める（会話用／エージェント用）。
 
-    土台はモード別の全体既定（temperature のみ。会話用 =
-    temperature_chat 既定 0.8、エージェント用 = temperature 既定 0.0。
-    残りの項目は None = llama-server 既定）。
+    土台はモード別の全体既定（会話用 temperature = temperature_chat
+    既定 0.8、エージェント用 temperature = temperature 既定 0.3）。
+    エージェント用は加えて repeat_penalty = AGENT_BASE_REPEAT_PENALTY を
+    土台とし、greedy な本文反復を抑える。それ以外の項目の土台は
+    None = llama-server 既定。
     アクティブプロファイルに sampling_chat / sampling_agent の上書きがあれば、
     モードに対応する側の「None でない項目」だけを上書きする。
     会話用 = そのターンでツールをまだ実行していないステップ（雑談・創作）。
     エージェント用 = ツール実行後のステップ・検収・回復再生成（安定側）。
-    どちらのモードでも上書きが無ければ従来どおり全体設定だけで生成する。
     """
     params: dict[str, Any] = {key: None for key in SAMPLING_PARAM_KEYS}
     params["temperature"] = config.temperature if agent_mode else config.temperature_chat
+    if agent_mode:
+        params["repeat_penalty"] = AGENT_BASE_REPEAT_PENALTY
     profile = config.get_active_profile()
     override = None
     if profile is not None:
@@ -178,6 +194,11 @@ def resolve_sampling(config: HarnessConfig, *, agent_mode: bool) -> dict[str, An
             value = getattr(override, key)
             if value is not None:
                 params[key] = value
+    if agent_mode:
+        # エージェント用 temperature の下限は最後に適用する。全体設定・
+        # プロファイル上書きのどちらで指定されても 0.3 を下回らない
+        # （エージェント用を 0.0 に落とす経路を残さない）。
+        params["temperature"] = max(params["temperature"], AGENT_BASE_TEMPERATURE)
     return params
 
 
@@ -382,6 +403,63 @@ def _retry_temperature(base: float, attempt: int) -> float:
     設定値が既に高い場合はそちらを下回らない。
     """
     return max(base, 0.3 + 0.2 * attempt)
+
+
+# --- 本文の同一フレーズ反復ループ検知と自動回復 -------------------------------
+# 2026-12-06 の本番事象: web_fetch 後の回答ステップはエージェント用
+# （temperature=0.0、反復抑制なし）に分類され、本文が同一フレーズの
+# 無限反復になった。既存の自動回復はツールコール JSON 破損専用で、
+# 通常文の反復は検知対象外だった。対策は2段構え: (1) エージェント用の
+# 土台に repeat_penalty を敷く（resolve_sampling 側）、(2) 生成中の本文を
+# 監視し、異常反復を検知したらそのステップを反復抑制を強めた
+# サンプリングで再生成する（本ブロック）。
+MAX_LOOP_RETRIES = 2
+_LOOP_MIN_PERIOD = 10
+_LOOP_MAX_PERIOD = 240
+_LOOP_MIN_REPEATS = 4
+_LOOP_MIN_TEXT = 160
+_LOOP_CHECK_EVERY = 48
+_LOOP_TAIL_WINDOW = 8192
+
+
+class _RepetitionLoopDetected(Exception):
+    """生成中の本文が同一フレーズの異常反復に陥ったことを示す。
+
+    kept_text はループ開始位置＋1 周期分までを残した本文で、回復を
+    諦める場合の確定テキストとして使う。
+    """
+
+    def __init__(self, kept_text: str, period: int) -> None:
+        super().__init__(f"repetition loop detected (period={period})")
+        self.kept_text = kept_text
+        self.period = period
+
+
+def _detect_repetition_loop(text: str) -> tuple[int, int] | None:
+    """本文末尾が同一フレーズの異常反復に陥っていないか検知する。
+
+    末尾の周期性を調べ、周期 10〜240 字のブロックが末尾に 4 回以上
+    連続していればループとみなす。戻り値は (保持位置, 周期) で、
+    保持位置は「ループ開始＋1 周期分」＝フレーズの最初の 1 回分は
+    正当な本文として残せる位置。
+    """
+    n = len(text)
+    if n < _LOOP_MIN_TEXT:
+        return None
+    offset = max(0, n - _LOOP_TAIL_WINDOW)
+    tail = text[offset:]
+    m = len(tail)
+    max_period = min(_LOOP_MAX_PERIOD, m // _LOOP_MIN_REPEATS)
+    for period in range(_LOOP_MIN_PERIOD, max_period + 1):
+        block = tail[m - period :]
+        count = 1
+        i = m - period
+        while i - period >= 0 and tail[i - period : i] == block:
+            count += 1
+            i -= period
+        if count >= _LOOP_MIN_REPEATS:
+            return (offset + i + period, period)
+    return None
 
 
 def _build_parse_failure_feedback(
@@ -1119,6 +1197,9 @@ class AgentRunner:
         server_parse_failures_total = 0  # サーバー側 500（パース失敗）のターン累積
         last_server_failure_column: int | None = None  # 同一箇所の再破損の検出用
         retry_temperature: float | None = None  # 回復再生成時だけ temperature を上げる
+        loop_retries = 0  # 反復ループ検知の連続リトライ回数（成功でリセット）
+        loop_retry_temperature: float | None = None  # ループ回復時だけの温度上書き
+        loop_repeat_penalty: float | None = None  # ループ回復時だけの反復抑制上書き
         # 生成予算ブーストの持ち越し。ツールコールが「打ち切り」で壊れた形跡が
         # ある場合、次の生成では thinking を切り、max_tokens を倍増して再発を防ぐ
         # （実測: reasoning が予算を食いツールコール本体が途中で切れていた）。
@@ -1243,6 +1324,7 @@ class AgentRunner:
                 while True:
                     step_content = ""
                     step_tool_calls = []
+                    loop_last_check = 0
                     got_first_token = False
                     step_t_first_tok: float | None = None
                     step_chunks = 0
@@ -1260,27 +1342,37 @@ class AgentRunner:
                     if boost:
                         boosted_generations += 1
 
+                    # 実効サンプリング: 回復系の上書き（ツールコール破損／
+                    # 反復ループ）をステップ既定より優先する。
+                    eff_temperature = retry_temperature
+                    if eff_temperature is None:
+                        eff_temperature = loop_retry_temperature
+                    if eff_temperature is None:
+                        eff_temperature = step_sampling["temperature"]
+                    eff_penalties: dict[str, Any] = {
+                        key: step_sampling[key]
+                        for key in (
+                            "top_p",
+                            "top_k",
+                            "repeat_penalty",
+                            "presence_penalty",
+                            "frequency_penalty",
+                        )
+                        if step_sampling[key] is not None
+                    }
+                    if loop_repeat_penalty is not None:
+                        eff_penalties["repeat_penalty"] = max(
+                            eff_penalties.get("repeat_penalty") or 1.0,
+                            loop_repeat_penalty,
+                        )
+
                     try:
                         async for ev in self.client.stream_chat_completion(
                             messages=messages,
                             tools=active_tools,
                             slot_id=self.config.slot_id,
-                            temperature=(
-                                retry_temperature
-                                if retry_temperature is not None
-                                else step_sampling["temperature"]
-                            ),
-                            **{
-                                key: step_sampling[key]
-                                for key in (
-                                    "top_p",
-                                    "top_k",
-                                    "repeat_penalty",
-                                    "presence_penalty",
-                                    "frequency_penalty",
-                                )
-                                if step_sampling[key] is not None
-                            },
+                            temperature=eff_temperature,
+                            **eff_penalties,
                             max_tokens=eff_max_tokens,
                             enable_thinking=eff_thinking,
                             parallel_tool_calls=self.config.parallel_tool_calls,
@@ -1317,6 +1409,17 @@ class AgentRunner:
                                     }
                                 step_content += ev.text
                                 yield {"type": "token", "step": step, "text": ev.text}
+                                if (
+                                    len(step_content) - loop_last_check >= _LOOP_CHECK_EVERY
+                                    and len(step_content) >= _LOOP_MIN_TEXT
+                                ):
+                                    loop_last_check = len(step_content)
+                                    _detected = _detect_repetition_loop(step_content)
+                                    if _detected is not None:
+                                        _keep_until, _period = _detected
+                                        raise _RepetitionLoopDetected(
+                                            step_content[:_keep_until], _period
+                                        )
                             elif ev.kind == "done":
                                 step_tool_calls = ev.tool_calls
                                 t_info = ev.timings or {}
@@ -1344,6 +1447,55 @@ class AgentRunner:
                                 total_prompt_ms += max(0.0, float(prompt_ms))
                                 if isinstance(t_info.get("predicted_per_second"), (int, float)):
                                     last_tps = float(t_info["predicted_per_second"])
+                    except _RepetitionLoopDetected as det:
+                        loop_retries += 1
+                        if loop_retries > MAX_LOOP_RETRIES:
+                            # 回復を諦め、ループ開始＋1周期分までの本文で確定する。
+                            logger.warning(
+                                "repetition loop recovery exhausted: turn=%s step=%s "
+                                "period=%s kept_chars=%s",
+                                turn_id,
+                                step,
+                                det.period,
+                                len(det.kept_text),
+                            )
+                            step_content = det.kept_text
+                            step_tool_calls = []
+                            yield {"type": "step_reset", "step": step}
+                            if det.kept_text:
+                                yield {
+                                    "type": "token",
+                                    "step": step,
+                                    "text": det.kept_text,
+                                }
+                            break
+                        loop_retry_temperature = max(
+                            step_sampling["temperature"] or 0.0,
+                            0.55 + 0.15 * loop_retries,
+                        )
+                        loop_repeat_penalty = 1.2
+                        logger.warning(
+                            "repetition loop recovery: turn=%s step=%s attempt=%s/%s "
+                            "period=%s retry_temperature=%s repeat_penalty=%s",
+                            turn_id,
+                            step,
+                            loop_retries,
+                            MAX_LOOP_RETRIES,
+                            det.period,
+                            loop_retry_temperature,
+                            loop_repeat_penalty,
+                        )
+                        yield {"type": "step_reset", "step": step}
+                        yield {
+                            "type": "phase",
+                            "phase": "recovering",
+                            "step": step,
+                            "detail": (
+                                f"ステップ {step}: 同じ文の繰り返しを検知し、"
+                                f"自動回復を試行中 ({loop_retries}/{MAX_LOOP_RETRIES})"
+                            ),
+                        }
+                        continue
                     except Exception as exc:
                         if not _is_tool_call_parse_error(exc):
                             raise
@@ -1424,6 +1576,9 @@ class AgentRunner:
                 parse_retries = 0
                 retry_temperature = None
                 pending_boost = 0
+                loop_retries = 0
+                loop_retry_temperature = None
+                loop_repeat_penalty = None
 
                 if not step_tool_calls:
                     reply_text = step_content.strip()
