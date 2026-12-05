@@ -22,6 +22,8 @@ export interface ManagedServerInfo {
   exit_code: number | null;
   command: string;
   last_command: string;
+  launched_profile_id: string | null;
+  launched_command: string;
   logs: string[];
 }
 

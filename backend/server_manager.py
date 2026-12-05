@@ -73,18 +73,60 @@ class ManagedServerManager:
         self._log_task: asyncio.Task[None] | None = None
         self._logs: deque[str] = deque(maxlen=120)
         self._last_command: str = ""
+        # 実際に起動中のサーバーがどのプロファイルで立ったか。config 側の
+        # active_profile_id と食い違っていないかを表示・判定するために保持する。
+        self._launched_profile_id: str | None = None
         self._lock = asyncio.Lock()
 
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
+    @property
+    def launched_profile_id(self) -> str | None:
+        return self._launched_profile_id if self.is_running() else None
+
+    def needs_restart_for(self, cfg: ServerLaunchConfig) -> bool:
+        """稼働中サーバーの実起動コマンドと cfg が食い違えば再起動が必要。"""
+        if not self.is_running():
+            return False
+        return build_launch_command_string(cfg) != self._last_command
+
+    @staticmethod
+    def validate_config(cfg: ServerLaunchConfig) -> None:
+        """起動前にファイルの実在を検証する（start と同じ条件・文言）。
+
+        プロファイル切替時に、稼働中サーバーを止める前に検証するために使う。
+        検証失敗時は config もサーバーも変更されない。
+        """
+        if not cfg.model_path.strip():
+            raise ValueError("モデルパス (-m) が未設定です")
+        model_p = Path(cfg.model_path.strip()).expanduser()
+        if not model_p.exists():
+            raise ValueError(f"モデルファイルが見つかりません: {model_p}")
+
+        if cfg.memt_path.strip():
+            memt_p = Path(cfg.memt_path.strip()).expanduser()
+            if not memt_p.exists():
+                raise ValueError(f"MemT ファイルが見つかりません: {memt_p}")
+
+        if cfg.mmproj_path.strip():
+            mm_p = Path(cfg.mmproj_path.strip()).expanduser()
+            if not mm_p.exists():
+                raise ValueError(f"mmproj ファイルが見つかりません: {mm_p}")
+
     def get_info(self, cfg: ServerLaunchConfig) -> dict[str, Any]:
+        running = self.is_running()
         return {
-            "managed_running": self.is_running(),
-            "pid": self._proc.pid if self.is_running() and self._proc else None,
-            "exit_code": self._proc.returncode if self._proc and not self.is_running() else None,
+            "managed_running": running,
+            "pid": self._proc.pid if running and self._proc else None,
+            "exit_code": self._proc.returncode if self._proc and not running else None,
             "command": build_launch_command_string(cfg),
             "last_command": self._last_command,
+            # 実際にロード中の側（真実はこちら）。command は現在の config から
+            # 組み立てた「次回起動時の」コマンドなので、切替未反映の検出には
+            # launched_* を見ること。
+            "launched_profile_id": self._launched_profile_id if running else None,
+            "launched_command": self._last_command if running else "",
             "logs": list(self._logs),
         }
 
@@ -126,24 +168,14 @@ class ManagedServerManager:
         if self._log_task and not self._log_task.done():
             self._log_task.cancel()
         self._proc = None
+        self._launched_profile_id = None
         return True
 
-    async def start(self, cfg: ServerLaunchConfig) -> dict[str, Any]:
-        if not cfg.model_path.strip():
-            raise ValueError("モデルパス (-m) が未設定です")
-        model_p = Path(cfg.model_path.strip()).expanduser()
-        if not model_p.exists():
-            raise ValueError(f"モデルファイルが見つかりません: {model_p}")
-
-        if cfg.memt_path.strip():
-            memt_p = Path(cfg.memt_path.strip()).expanduser()
-            if not memt_p.exists():
-                raise ValueError(f"MemT ファイルが見つかりません: {memt_p}")
-
-        if cfg.mmproj_path.strip():
-            mm_p = Path(cfg.mmproj_path.strip()).expanduser()
-            if not mm_p.exists():
-                raise ValueError(f"mmproj ファイルが見つかりません: {mm_p}")
+    async def start(
+        self, cfg: ServerLaunchConfig, profile_id: str | None = None
+    ) -> dict[str, Any]:
+        # 検証は旧サーバーを止める前に行う。失敗時は旧サーバーが残る。
+        self.validate_config(cfg)
 
         if cfg.memt_path.strip() and cfg.state_file.strip():
             Path(cfg.state_file.strip()).expanduser().parent.mkdir(parents=True, exist_ok=True)
@@ -175,6 +207,7 @@ class ManagedServerManager:
                 raise ValueError(f"llama-server バイナリが見つかりません: {args[0]}") from exc
 
             self._proc = proc
+            self._launched_profile_id = profile_id
             self._log_task = asyncio.create_task(self._read_logs(proc))
             self._logs.append(f"[memt-harness] Started PID {proc.pid}: {self._last_command}")
             return self.get_info(cfg)

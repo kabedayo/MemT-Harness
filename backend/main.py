@@ -103,6 +103,20 @@ def create_app(
     except Exception:
         pass
 
+    def effective_launch_config_for(profile_id: str) -> ServerLaunchConfig:
+        """指定プロファイルの起動設定（そのプロファイルのアクティブスロットで上書き）。"""
+        prof = next(
+            (p for p in cfg_mgr.config.model_profiles if p.id == profile_id), None
+        )
+        if prof is None:
+            return cfg_mgr.config.server_launch
+        slot = memory_registry.active_for_profile(profile_id)
+        if slot is not None:
+            return prof.launch.model_copy(
+                update={"state_file": str(memory_registry.state_path(slot))}
+            )
+        return prof.launch
+
     def effective_launch_config() -> ServerLaunchConfig:
         """アクティブな記憶スロットの状態ファイルで上書きした起動設定を返す。"""
         sl = cfg_mgr.config.server_launch
@@ -262,23 +276,46 @@ def create_app(
     async def api_select_profile(profile_id: str, body: ProfileSelectRequest | None = None) -> dict[str, Any]:
         if turn_lock.locked():
             raise HTTPException(status_code=409, detail="実行中のターンが完了してからモデルを切り替えてください")
-        try:
-            updated = cfg_mgr.update(ConfigUpdate(active_profile_id=profile_id))
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        recent_turns.clear()
-        managed_info = server_mgr.get_info(effective_launch_config())
-        if body and body.restart_server:
+        target = next(
+            (p for p in cfg_mgr.config.model_profiles if p.id == profile_id), None
+        )
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"モデルプロファイルが見つかりません: {profile_id}")
+        profile_changed = profile_id != cfg_mgr.config.active_profile_id
+        target_cfg = effective_launch_config_for(profile_id)
+        was_running = server_mgr.is_running()
+        # 稼働中サーバーが旧プロファイルのまま残る事故を防ぐ: プロファイルが
+        # 変わる／実起動コマンドと食い違う場合は、restart_server フラグの有無に
+        # 関わらず必ず新プロファイルの構成で再起動する。再起動が必要な場合は
+        # 先に起動設定を検証し、失敗したら config もサーバーも切り替えない
+        # （表示と実ロードが食い違った状態を作らない）。
+        restart_needed = was_running and (
+            profile_changed or server_mgr.needs_restart_for(target_cfg)
+        )
+        if restart_needed:
             try:
-                managed_info = await server_mgr.start(effective_launch_config())
-                sl = updated.server_launch
-                connect_host = "127.0.0.1" if sl.host in ("0.0.0.0", "::") else sl.host
-                updated = cfg_mgr.update(ConfigUpdate(llama_server_url=f"http://{connect_host}:{sl.port}"))
+                ManagedServerManager.validate_config(target_cfg)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+        updated = cfg_mgr.update(ConfigUpdate(active_profile_id=profile_id))
+        recent_turns.clear()
+        managed_info = server_mgr.get_info(effective_launch_config())
+        restarted = False
+        if restart_needed or (not was_running and body and body.restart_server):
+            try:
+                managed_info = await server_mgr.start(
+                    effective_launch_config(), profile_id=profile_id
+                )
+                restarted = True
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            sl = updated.server_launch
+            connect_host = "127.0.0.1" if sl.host in ("0.0.0.0", "::") else sl.host
+            updated = cfg_mgr.update(ConfigUpdate(llama_server_url=f"http://{connect_host}:{sl.port}"))
         return {
             "config": updated.model_dump(),
             "managed_server": managed_info,
+            "server_restarted": restarted,
         }
 
     # --- OpenAI-compatible Auto-Commit Proxy (for OpenCode / Cline / external agents) ---
@@ -455,7 +492,7 @@ def create_app(
             raise HTTPException(status_code=409, detail="実行中のターンが完了してからサーバーを起動してください")
         sl = cfg_mgr.config.server_launch
         try:
-            info = await server_mgr.start(effective_launch_config())
+            info = await server_mgr.start(effective_launch_config(), profile_id=cfg_mgr.config.active_profile_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         # Sync harness URL to the managed server's host & port
@@ -542,10 +579,10 @@ def create_app(
                 slot = memory_registry.rename(slot_id, body.name)
             except ValueError as exc:
                 if was_running:
-                    await server_mgr.start(effective_launch_config())
+                    await server_mgr.start(effective_launch_config(), profile_id=cfg_mgr.config.active_profile_id)
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if was_running:
-                await server_mgr.start(effective_launch_config())
+                await server_mgr.start(effective_launch_config(), profile_id=cfg_mgr.config.active_profile_id)
         if body.note is not None:
             slot = memory_registry.update_note(slot_id, body.note)
         return memory_payload(slot)
@@ -593,7 +630,7 @@ def create_app(
         connected = False
         if restart_server:
             try:
-                managed_info = await server_mgr.start(effective_launch_config())
+                managed_info = await server_mgr.start(effective_launch_config(), profile_id=cfg_mgr.config.active_profile_id)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             sl = cfg_mgr.config.server_launch

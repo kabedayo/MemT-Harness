@@ -235,12 +235,16 @@ export function App() {
 
   const handleSelectProfile = async (profileId: string) => {
     try {
-      const res = await selectModelProfile(profileId, false);
+      const res = await selectModelProfile(profileId, true);
       setConfig(res.config);
       setManagedServer(res.managed_server);
       await refreshStatus();
       const prof = res.config.model_profiles.find((p) => p.id === profileId);
-      showToast(`モデルプロファイルを「${prof?.name || profileId}」に切り替えました`);
+      showToast(
+        res.server_restarted
+          ? `モデルプロファイルを「${prof?.name || profileId}」に切り替えました（サーバーを再起動しました）`
+          : `モデルプロファイルを「${prof?.name || profileId}」に切り替えました`
+      );
     } catch (err) {
       showToast(`モデル切替エラー: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -712,6 +716,7 @@ export function App() {
         busy={busy}
         config={config}
         server={server}
+        managedServer={managedServer}
         proxyAutoCommits={proxyStats?.auto_commits ?? 0}
         sessions={sessions}
         activeSessionId={activeSessionId}

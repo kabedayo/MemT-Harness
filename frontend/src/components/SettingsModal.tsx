@@ -209,7 +209,7 @@ export function SettingsModal({
   const handleSwitchProfile = async (p: ModelProfile) => {
     setEditingProfile(structuredClone(p));
     try {
-      const res = await selectModelProfile(p.id, false);
+      const res = await selectModelProfile(p.id, true);
       setDraft(res.config);
       setManaged(res.managed_server);
       await onRefreshStatus();

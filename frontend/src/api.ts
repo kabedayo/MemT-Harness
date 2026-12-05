@@ -74,7 +74,7 @@ export async function shutdownHarness(): Promise<{ shutting_down: boolean }> {
 export async function selectModelProfile(
   profileId: string,
   restartServer = false
-): Promise<{ config: HarnessConfig; managed_server: ManagedServerInfo }> {
+): Promise<{ config: HarnessConfig; managed_server: ManagedServerInfo; server_restarted?: boolean }> {
   const resp = await fetch(`/api/profiles/${encodeURIComponent(profileId)}/select`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

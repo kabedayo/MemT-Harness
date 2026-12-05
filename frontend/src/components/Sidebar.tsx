@@ -24,6 +24,7 @@ import {
 import type {
   ChatSessionSummary,
   HarnessConfig,
+  ManagedServerInfo,
   MemorySlot,
   ServerStatus,
   SessionSearchResult,
@@ -83,6 +84,7 @@ export function Sidebar({
   onOpenSettings,
   onShutdown,
   proxyAutoCommits,
+  managedServer,
 }: {
   collapsed: boolean;
   onToggleCollapse: () => void;
@@ -91,6 +93,7 @@ export function Sidebar({
   busy: boolean;
   config: HarnessConfig | null;
   server: ServerStatus | null;
+  managedServer: ManagedServerInfo | null;
   proxyAutoCommits: number;
   sessions: ChatSessionSummary[];
   activeSessionId: string | null;
@@ -542,6 +545,17 @@ export function Sidebar({
               ))}
             </select>
           )}
+          {config &&
+            managedServer?.managed_running &&
+            managedServer.launched_profile_id &&
+            managedServer.launched_profile_id !== config.active_profile_id && (
+              <div className="pill warn" style={{ marginTop: 6, whiteSpace: "normal" }}>
+                注意: サーバーは「
+                {config.model_profiles.find((p) => p.id === managedServer.launched_profile_id)?.name ??
+                  managedServer.launched_profile_id}
+                」で稼働中です。選択中のプロファイルとは異なります
+              </div>
+            )}
           <div className="status-card">
             <div className="status-line">
               <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
