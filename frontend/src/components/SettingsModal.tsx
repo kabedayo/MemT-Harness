@@ -144,7 +144,7 @@ export function SettingsModal({
           max_steps: Number(draft.max_steps),
           verify_max_rounds: Number(draft.verify_max_rounds ?? 2),
           verify_max_steps: Number(draft.verify_max_steps ?? 30),
-          handover_enabled: draft.handover_enabled ?? true,
+          handover_enabled: draft.handover_enabled ?? false,
           parallel_tool_calls: draft.parallel_tool_calls,
           planning_mode: draft.planning_mode,
           proxy_auto_commit: draft.proxy_auto_commit,
@@ -573,7 +573,7 @@ export function SettingsModal({
                   </span>
                   <input
                     type="checkbox"
-                    checked={draft.handover_enabled ?? true}
+                    checked={draft.handover_enabled ?? false}
                     onChange={(e) =>
                       setDraft((c) => ({ ...c, handover_enabled: e.target.checked }))
                     }

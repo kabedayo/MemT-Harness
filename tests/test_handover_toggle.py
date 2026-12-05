@@ -1,6 +1,6 @@
 """セッション引き継ぎ ON/OFF 設定（handover_enabled）のテスト。
 
-- 既定値は True（従来動作）
+- 既定値は False（引き継ぎは設定で ON にしたときだけ動く）
 - 設定の保存→再読込で値が往復する
 - ON: 前セッションの保存済み要約が新規セッションへ引き継がれる（従来どおり）
 - OFF: 保存済み要約があっても引き継がれない／要約生成も行われない
@@ -33,25 +33,25 @@ FACT_TURNS = [
 ]
 
 
-def test_handover_enabled_defaults_true() -> None:
-    assert HarnessConfig().handover_enabled is True
+def test_handover_enabled_defaults_false() -> None:
+    assert HarnessConfig().handover_enabled is False
 
 
 def test_handover_enabled_config_roundtrip(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.json"
     mgr = ConfigManager(path=cfg_path)
-    assert mgr.config.handover_enabled is True
-
-    mgr.update(ConfigUpdate(handover_enabled=False))
     assert mgr.config.handover_enabled is False
+
+    mgr.update(ConfigUpdate(handover_enabled=True))
+    assert mgr.config.handover_enabled is True
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-    assert raw["handover_enabled"] is False
+    assert raw["handover_enabled"] is True
 
     reloaded = ConfigManager(path=cfg_path)
-    assert reloaded.config.handover_enabled is False
+    assert reloaded.config.handover_enabled is True
 
-    reloaded.update(ConfigUpdate(handover_enabled=True))
-    assert ConfigManager(path=cfg_path).config.handover_enabled is True
+    reloaded.update(ConfigUpdate(handover_enabled=False))
+    assert ConfigManager(path=cfg_path).config.handover_enabled is False
 
 
 def _make_client(
