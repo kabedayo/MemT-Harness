@@ -36,14 +36,21 @@ MAX_IMAGE_DIMENSION = 1024
 
 # --- Web 検索 / 取得ツールの上限値 ---
 # 検索は API キー不要の HTML 版エンドポイントを使う（キー・登録なしで使えるため）。
-# 主軸は Bing HTML 版: DuckDuckGo HTML 版は実測でボット判定（HTTP 202）を返し
-# 実用にならなかったため、DDG はフォールバックに回している。
-# Google はキーなし HTML では JavaScript 有効化ページしか返らず（通常クエリでも
-# 同じ壁で結果が取れない）、実測の結果採用していない。
-# Bing は成人向け等のクエリでフィルタにより無関係な結果だけを返すことがある
-# ため、関連性チェック（_results_relevant）で弾いて次のエンジンへ落とす。
+# 主軸は Yahoo! JAPAN: 通常の HTTP GET で結果ページがそのまま返り（ボット壁
+# なし）、成人向けクエリでもフィルタで結果が置き換えられない（実測）。
+# 日本語クエリの結果も Bing と同等以上だったため主経路にした。Bing は
+# マークアップが安定していて英語クエリに強いので予備に残し、Yahoo の
+# ページ構造が変わって抽出できなくなった場合は自動で Bing に落ちる。
+# DuckDuckGo HTML 版は実測でボット判定（HTTP 202）を返し実用にならなかった
+# ため、最終フォールバックとして残している。
+# Google はキーなし HTML では JavaScript 有効化ページしか返らず（通常クエリ
+# でも同じ壁で結果が取れない）、実測の結果採用していない。Brave / Yandex /
+# Mojeek / Startpage も入口のボット壁（CAPTCHA / JS チャレンジ）で全滅した。
+# どのエンジンもフィルタ等で無関係な結果だけを返すことがあるため、
+# 関連性チェック（_results_relevant）で弾いて次のエンジンへ落とす。
 WEB_SEARCH_ENDPOINT = "https://html.duckduckgo.com/html/"
 BING_SEARCH_ENDPOINT = "https://www.bing.com/search"
+YAHOO_SEARCH_ENDPOINT = "https://search.yahoo.co.jp/search"
 WEB_SEARCH_MAX_RESULTS = 5
 WEB_SEARCH_TIMEOUT_SEC = 15.0
 WEB_FETCH_TIMEOUT_SEC = 20.0
@@ -1001,6 +1008,117 @@ def _parse_bing_results(html_text: str, limit: int) -> list[dict[str, str]]:
     return out
 
 
+class _YahooResultsParser(HTMLParser):
+    """Yahoo! JAPAN 検索の結果カード（div.sw-Card.Algo）を��り出す。
+
+    オーガニック結果は class に Algo を含むカードだけ（AnswerAuction や
+    AnswerVideoUniversal 等の自社サービス誘導カードは class で区別できる）。
+    タイトルは a.sw-Card__titleInner 内の h3、リンク先はその a の href
+    （実 URL が直接入っている）、スニペットは p.sw-Card__summary。
+    summary 冒頭の日付（span.util-Text--sub と区切りの span.util-Delimiter）
+    は本文ではないので読み飛ばす。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, Any]] = []
+        self._current: dict[str, Any] | None = None
+        self._div_depth = 0
+        self._in_title_link = False
+        self._in_h3 = False
+        self._in_summary = False
+        self._summary_span_stack: list[bool] = []
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = dict(attrs)
+        classes = (attr.get("class") or "").split()
+        if tag == "div":
+            if self._current is None:
+                if "sw-Card" in classes and "Algo" in classes:
+                    self._current = {"title": "", "href": "", "snippets": []}
+                    self._div_depth = 1
+                return
+            self._div_depth += 1
+        if self._current is None:
+            return
+        if tag == "a" and "sw-Card__titleInner" in classes and not self._current["href"]:
+            self._current["href"] = attr.get("href") or ""
+            self._in_title_link = True
+        elif tag == "h3" and self._in_title_link:
+            self._in_h3 = True
+            self._buf = []
+        elif tag == "p" and "sw-Card__summary" in classes:
+            self._in_summary = True
+            self._summary_span_stack = []
+            self._buf = []
+        elif tag == "span" and self._in_summary:
+            self._summary_span_stack.append(
+                "util-Text--sub" in classes or "util-Delimiter" in classes
+            )
+
+    def handle_data(self, data: str) -> None:
+        if self._in_h3:
+            self._buf.append(data)
+        elif self._in_summary and not any(self._summary_span_stack):
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._current is None:
+            return
+        if tag == "h3" and self._in_h3:
+            self._current["title"] = " ".join("".join(self._buf).split())
+            self._in_h3 = False
+            self._buf = []
+        elif tag == "a" and self._in_title_link:
+            self._in_title_link = False
+        elif tag == "span" and self._in_summary and self._summary_span_stack:
+            self._summary_span_stack.pop()
+        elif tag == "p" and self._in_summary:
+            text = " ".join("".join(self._buf).split())
+            if text:
+                self._current["snippets"].append(text)
+            self._in_summary = False
+            self._summary_span_stack = []
+            self._buf = []
+        elif tag == "div":
+            self._div_depth -= 1
+            if self._div_depth <= 0:
+                self.results.append(self._current)
+                self._current = None
+                self._in_title_link = False
+                self._in_h3 = False
+                self._in_summary = False
+                self._summary_span_stack = []
+                self._buf = []
+
+
+def _parse_yahoo_results(html_text: str, limit: int) -> list[dict[str, str]]:
+    parser = _YahooResultsParser()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+    out: list[dict[str, str]] = []
+    for r in parser.results:
+        url = str(r.get("href") or "")
+        title = str(r.get("title") or "")
+        if not url or not title:
+            continue
+        snippets = [str(s) for s in r.get("snippets") or []]
+        snippet = snippets[0] if snippets else ""
+        out.append(
+            {
+                "title": html_lib.unescape(title) or url,
+                "url": url,
+                "snippet": html_lib.unescape(snippet)[:300],
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
 class _PageTextExtractor(HTMLParser):
     """HTML からタイトルと本文テキスト（タグ除去）を取り出す。"""
 
@@ -1102,7 +1220,9 @@ async def _tool_web_search(args: dict[str, Any]) -> ToolResult:
     if not query:
         raise ToolError("query が指定されていません")
     encoded = urllib.parse.urlencode({"q": query})
+    yahoo_encoded = urllib.parse.urlencode({"p": query})
     attempts = [
+        ("yahoo", f"{YAHOO_SEARCH_ENDPOINT}?{yahoo_encoded}", _parse_yahoo_results),
         ("bing", f"{BING_SEARCH_ENDPOINT}?{encoded}", _parse_bing_results),
         ("duckduckgo", f"{WEB_SEARCH_ENDPOINT}?{encoded}", _parse_ddg_results),
     ]

@@ -73,8 +73,8 @@ async def test_web_search_formats_results(tmp_path: Path, mock_fetch) -> None:
     assert "Direct Result 2" in res.model_output
     assert res.meta["count"] == 3
     assert res.meta["urls"][0] == "https://example.com/page1"
-    # 検索エンドポイントへクエリが渡っている
-    assert "q=Example" in mock_fetch["calls"][0]
+    # 検索エンドポイントへクエリが渡っている（主経路の Yahoo! JAPAN は p= パラメータ）
+    assert "p=Example" in mock_fetch["calls"][0]
 
 
 BING_HTML = """
@@ -97,6 +97,96 @@ async def test_web_search_bing_results(tmp_path: Path, mock_fetch) -> None:
     assert "Bing Result Title" in res.model_output
     assert "Bing snippet text here" in res.model_output
     assert "Plain snippet" in res.model_output
+
+
+YAHOO_HTML = """
+<html><body>
+<div class="sw-CardBase"><div class="sw-Card Algo"><section>
+<div class="sw-Card__section sw-Card__section--header"><div class="sw-Card__title"><a href="https://dic.pixiv.net/a/%E8%A7%A6%E6%89%8B" class="sw-Card__titleInner"><h3 class="sw-Card__titleMain"><span>触手 (しょくしゅ)とは【ピクシブ百科事典】</span></h3></a></div></div>
+<div class="sw-Card__section"><p class="sw-Card__summary">
+    <span class="util-Text--sub">2025/12/1</span>
+    <span class="util-Delimiter">-</span>触手とは、イカやタコなどの頭足類が持つ腕のこと。創作における触手についても解説する。</p></div>
+</section></div></div>
+<div class="sw-CardBase"><div class="sw-Card AnswerAuction"><section>
+<div class="sw-Card__section sw-Card__section--header"><div class="sw-Card__title"><a href="https://auctions.yahoo.co.jp/search/search?p=x" class="sw-Card__titleInner"><h3 class="sw-Card__titleMain"><span>触手をすべて見る（999件）</span></h3></a></div></div>
+</section></div></div>
+<div class="sw-CardBase"><div class="sw-Card Algo Algo-anotherSuggest"><section>
+<div class="sw-Card__section sw-Card__section--header"><div class="sw-Card__title"><a href="https://ja.wikipedia.org/wiki/%E8%A7%A6%E6%89%8B%E8%B2%AC%E3%82%81" class="sw-Card__titleInner"><h3 class="sw-Card__titleMain"><span>触手責め - Wikipedia</span></h3></a></div></div>
+<div class="sw-Card__section"><p class="sw-Card__summary">触手責めとは、フィクションにおけるシチュエーションのこと。</p></div>
+</section></div></div>
+</body></html>
+""".encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_web_search_yahoo_results(tmp_path: Path, mock_fetch) -> None:
+    mock_fetch["response"] = ("https://search.yahoo.co.jp/search", 200, "text/html; charset=utf-8", YAHOO_HTML)
+    res = await execute_tool("web_search", {"query": "触手"}, str(tmp_path))
+    assert res.ok
+    assert res.meta["engine"] == "yahoo"
+    # Answer 系の自社サービス誘導カードは結果に含めない
+    assert res.meta["count"] == 2
+    assert res.meta["urls"][0] == "https://dic.pixiv.net/a/%E8%A7%A6%E6%89%8B"
+    assert "ピクシブ百科事典" in res.model_output
+    assert "触手責め - Wikipedia" in res.model_output
+    # スニペット冒頭の日付は本文に含めない
+    assert "2025/12/1" not in res.model_output
+    # 主経路として Yahoo! JAPAN へ最初に問い合わせている
+    assert "search.yahoo.co.jp" in mock_fetch["calls"][0]
+
+
+def _routing_fetch(monkeypatch: pytest.MonkeyPatch, by_host: dict[str, bytes]):
+    """ホスト名で返す HTML を切り替える _http_fetch フェイク。"""
+
+    async def fake_fetch(url: str, *, timeout_sec: float, max_bytes: int):
+        for host, body in by_host.items():
+            if host in url:
+                return (url, 200, "text/html; charset=utf-8", body)
+        return (url, 200, "text/html; charset=utf-8", b"<html></html>")
+
+    monkeypatch.setattr(tools_mod, "_http_fetch", fake_fetch)
+
+
+@pytest.mark.asyncio
+async def test_web_search_yahoo_empty_falls_back_to_bing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Yahoo のページ構造が変わって抽出 0 件になった場合は Bing が引き受ける
+    _routing_fetch(monkeypatch, {"yahoo": b"<html></html>", "bing": BING_RELEVANT_HTML})
+    res = await execute_tool("web_search", {"query": "触手エロ小説 おすすめ"}, str(tmp_path))
+    assert res.ok
+    assert res.meta["engine"] == "bing"
+
+
+YAHOO_IRRELEVANT_HTML = """
+<html><body>
+<div class="sw-CardBase"><div class="sw-Card Algo"><section>
+<div class="sw-Card__section sw-Card__section--header"><div class="sw-Card__title"><a href="https://www.nyny.co.jp/salon/112818/" class="sw-Card__titleInner"><h3 class="sw-Card__titleMain"><span>美容室 NYNY 阪急西宮北口店</span></h3></a></div></div>
+<div class="sw-Card__section"><p class="sw-Card__summary">ヘアサロン・美容院のご予約はこちら</p></div>
+</section></div></div>
+</body></html>
+""".encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_web_search_yahoo_irrelevant_falls_back_to_bing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Yahoo が無関係な結果しか返さない場合も関連性ゲートで弾いて Bing へ落とす
+    _routing_fetch(monkeypatch, {"yahoo": YAHOO_IRRELEVANT_HTML, "bing": BING_RELEVANT_HTML})
+    res = await execute_tool("web_search", {"query": "触手エロ小説 おすすめ"}, str(tmp_path))
+    assert res.ok
+    assert res.meta["engine"] == "bing"
+    assert "ピクシブ百科事典" in res.model_output
+
+
+@pytest.mark.asyncio
+async def test_web_search_bing_filtered_adult_query_succeeds_via_yahoo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 本命ケース: Bing がフィルタで無関係な結果を返す成人向けクエリでも、
+    # 主経路の Yahoo が実結果を返すため検索が成功する
+    _routing_fetch(monkeypatch, {"yahoo": YAHOO_HTML, "bing": BING_IRRELEVANT_HTML})
+    res = await execute_tool("web_search", {"query": "触手エロ小説 おすすめ"}, str(tmp_path))
+    assert res.ok
+    assert res.meta["engine"] == "yahoo"
+    assert "ピクシブ百科事典" in res.model_output
 
 
 @pytest.mark.asyncio
