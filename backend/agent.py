@@ -496,6 +496,7 @@ class AgentRunner:
                         args=parsed_args,
                         workspace_dir=self.config.workspace_dir,
                         restrict_workspace=self.config.restrict_workspace,
+                        view_image_extra_read_dirs=self.config.view_image_extra_read_dirs,
                         cancel_event=cancel_event,
                     )
                 results.append((call_id, tool_name, tr))
@@ -524,6 +525,7 @@ class AgentRunner:
                         args=parsed_args,
                         workspace_dir=self.config.workspace_dir,
                         restrict_workspace=self.config.restrict_workspace,
+                        view_image_extra_read_dirs=self.config.view_image_extra_read_dirs,
                         cancel_event=cancel_event,
                     )
                     return call_id, tool_name, tr
@@ -536,6 +538,7 @@ class AgentRunner:
                         args=parsed_args,
                         workspace_dir=self.config.workspace_dir,
                         restrict_workspace=self.config.restrict_workspace,
+                        view_image_extra_read_dirs=self.config.view_image_extra_read_dirs,
                         cancel_event=cancel_event,
                     )
                     return call_id, tool_name, tr
@@ -546,6 +549,7 @@ class AgentRunner:
                 args=parsed_args,
                 workspace_dir=self.config.workspace_dir,
                 restrict_workspace=self.config.restrict_workspace,
+                view_image_extra_read_dirs=self.config.view_image_extra_read_dirs,
                 cancel_event=cancel_event,
             )
             return call_id, tool_name, tr

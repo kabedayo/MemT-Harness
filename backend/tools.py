@@ -223,17 +223,44 @@ class ToolError(Exception):
     pass
 
 
-def _resolve_path(workspace_dir: str, raw_path: str, restrict_workspace: bool) -> tuple[Path, str]:
+def _resolve_path(
+    workspace_dir: str,
+    raw_path: str,
+    restrict_workspace: bool,
+    extra_read_dirs: list[str] | None = None,
+) -> tuple[Path, str]:
     ws = Path(workspace_dir).expanduser().resolve()
     p = Path(raw_path).expanduser()
     resolved = (ws / p).resolve() if not p.is_absolute() else p.resolve()
     if restrict_workspace:
-        try:
-            resolved.relative_to(ws)
-        except ValueError as exc:
+        # 判定は realpath 解決後の実パスで行う（シンボリックリンク経由で許可範囲外へ
+        # 逃げる経路を塞ぐ）。extra_read_dirs は view_image 専用の追加読み取り許可
+        # フォルダで、呼び出し側が設定（config.view_image_extra_read_dirs）を渡した
+        # ときだけ有効になる。書き込み系・read_file は渡さないので従来どおり。
+        allowed_roots = [ws]
+        for d in extra_read_dirs or []:
+            d = str(d).strip()
+            if d:
+                allowed_roots.append(Path(d).expanduser().resolve())
+        allowed = False
+        for root in allowed_roots:
+            try:
+                resolved.relative_to(root)
+                allowed = True
+                break
+            except ValueError:
+                continue
+        if not allowed:
+            if extra_read_dirs is not None:
+                extras = ", ".join(str(r) for r in allowed_roots[1:]) or "なし"
+                raise ToolError(
+                    f"アクセス可能範囲外です: {resolved}"
+                    f"（読み取り可能なのはワークスペース内と追加許可フォルダのみです。"
+                    f" workspace: {ws} / 追加許可フォルダ: {extras}）"
+                )
             raise ToolError(
                 f"ワークスペース外へのアクセスは禁止されています: {resolved} (workspace: {ws})"
-            ) from exc
+            )
     try:
         display_path = str(resolved.relative_to(ws))
     except ValueError:
@@ -451,12 +478,15 @@ def _encode_image_for_model(raw_bytes: bytes, suffix: str) -> tuple[str, int | N
 
 
 def _tool_view_image(
-    args: dict[str, Any], workspace_dir: str, restrict_workspace: bool
+    args: dict[str, Any],
+    workspace_dir: str,
+    restrict_workspace: bool,
+    extra_read_dirs: list[str] | None = None,
 ) -> ToolResult:
     raw_path = str(args.get("path", "")).strip()
     if not raw_path:
         raise ToolError("path が指定されていません")
-    resolved, display_path = _resolve_path(workspace_dir, raw_path, restrict_workspace)
+    resolved, display_path = _resolve_path(workspace_dir, raw_path, restrict_workspace, extra_read_dirs)
     if not resolved.exists() or not resolved.is_file():
         raise ToolError(f"画像ファイルが見つかりません: {display_path}")
     suffix = resolved.suffix.lower()
@@ -629,13 +659,16 @@ async def execute_tool(
     workspace_dir: str,
     restrict_workspace: bool = True,
     cancel_event: asyncio.Event | None = None,
+    view_image_extra_read_dirs: list[str] | None = None,
 ) -> ToolResult:
     t0 = time.perf_counter()
     try:
         if name == "read_file":
             res = await asyncio.to_thread(_tool_read_file, args, workspace_dir, restrict_workspace)
         elif name == "view_image":
-            res = await asyncio.to_thread(_tool_view_image, args, workspace_dir, restrict_workspace)
+            res = await asyncio.to_thread(
+                _tool_view_image, args, workspace_dir, restrict_workspace, view_image_extra_read_dirs
+            )
         elif name == "write_file":
             res = await asyncio.to_thread(_tool_write_file, args, workspace_dir, restrict_workspace)
         elif name == "edit_file":

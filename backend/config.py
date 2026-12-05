@@ -136,6 +136,8 @@ class HarnessConfig(BaseModel):
     planning_mode: bool = True
     proxy_auto_commit: bool = True
     restrict_workspace: bool = True
+    # view_image 専用の追加読み取り許可フォルダ（読み取りのみ緩和。write_file / edit_file / read_file は対象外）
+    view_image_extra_read_dirs: list[str] = Field(default_factory=lambda: ["/tmp"])
     include_ledger_in_system: bool = True
     include_workspace_tree: bool = True
     recent_turns_window: int = Field(default=2, ge=0, le=10)
@@ -165,6 +167,7 @@ class ConfigUpdate(BaseModel):
     planning_mode: bool | None = None
     proxy_auto_commit: bool | None = None
     restrict_workspace: bool | None = None
+    view_image_extra_read_dirs: list[str] | None = None
     include_ledger_in_system: bool | None = None
     include_workspace_tree: bool | None = None
     recent_turns_window: int | None = Field(default=None, ge=0, le=10)

@@ -150,6 +150,9 @@ export function SettingsModal({
           commit_max_chars: Number(draft.commit_max_chars),
           enable_thinking: draft.enable_thinking,
           restrict_workspace: draft.restrict_workspace,
+          view_image_extra_read_dirs: (draft.view_image_extra_read_dirs ?? [])
+            .map((s) => s.trim())
+            .filter(Boolean),
           include_ledger_in_system: draft.include_ledger_in_system,
           include_workspace_tree: draft.include_workspace_tree,
           recent_turns_window: Number(draft.recent_turns_window),
@@ -468,6 +471,28 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+                <span className="field-label">
+                  <span>view_image の追加読み取り許可フォルダ</span>
+                  <span>画像の読み取り（view_image）だけを緩和します。1行に1パス。書き込み・read_file はワークスペース内のみのままです</span>
+                </span>
+                <textarea
+                  rows={3}
+                  className="text-input mono"
+                  value={(draft.view_image_extra_read_dirs ?? []).join("\n")}
+                  onChange={(e) =>
+                    setDraft((c) => ({
+                      ...c,
+                      view_image_extra_read_dirs: e.target.value
+                        .split(/[\n,]/)
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    }))
+                  }
+                  placeholder="/tmp"
+                />
               </div>
 
               <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 6 }}>

@@ -114,6 +114,7 @@ export interface HarnessConfig {
   planning_mode: boolean;
   proxy_auto_commit: boolean;
   restrict_workspace: boolean;
+  view_image_extra_read_dirs: string[];
   include_ledger_in_system: boolean;
   include_workspace_tree: boolean;
   recent_turns_window: number;
