@@ -134,6 +134,8 @@ class HarnessConfig(BaseModel):
     verify_max_rounds: int = Field(default=2, ge=0, le=99)
     # 検収フェーズ専用のステップ予算（本体の max_steps とは別枠で数える）。0 = 無制限
     verify_max_steps: int = Field(default=30, ge=0, le=999)
+    # セッション引き継ぎ: 新規セッション開始時に前セッションの要約を生成・差し込むか
+    handover_enabled: bool = True
     parallel_tool_calls: bool = True
     planning_mode: bool = True
     proxy_auto_commit: bool = True
@@ -166,6 +168,7 @@ class ConfigUpdate(BaseModel):
     max_steps: int | None = Field(default=None, ge=1, le=100)
     verify_max_rounds: int | None = Field(default=None, ge=0, le=99)
     verify_max_steps: int | None = Field(default=None, ge=0, le=999)
+    handover_enabled: bool | None = None
     parallel_tool_calls: bool | None = None
     planning_mode: bool | None = None
     proxy_auto_commit: bool | None = None

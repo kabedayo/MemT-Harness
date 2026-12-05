@@ -126,6 +126,7 @@ export interface HarnessConfig {
   max_steps: number;
   verify_max_rounds: number;
   verify_max_steps: number;
+  handover_enabled: boolean;
   parallel_tool_calls: boolean;
   planning_mode: boolean;
   proxy_auto_commit: boolean;

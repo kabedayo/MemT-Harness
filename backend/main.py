@@ -325,7 +325,8 @@ def create_app(
         )
         # 前セッションの引き継ぎ: 要約が無ければ生成し、新セッションへ差し込む。
         # 要約生成の失敗でセッション作成自体を失敗させない。
-        if body is None or body.include_handover:
+        # 設定 handover_enabled が OFF のときは、リクエスト側の指定より優先して引き継がない。
+        if cfg_mgr.config.handover_enabled and (body is None or body.include_handover):
             try:
                 await prepare_handover(
                     sessions,

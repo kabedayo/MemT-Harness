@@ -144,6 +144,7 @@ export function SettingsModal({
           max_steps: Number(draft.max_steps),
           verify_max_rounds: Number(draft.verify_max_rounds ?? 2),
           verify_max_steps: Number(draft.verify_max_steps ?? 30),
+          handover_enabled: draft.handover_enabled ?? true,
           parallel_tool_calls: draft.parallel_tool_calls,
           planning_mode: draft.planning_mode,
           proxy_auto_commit: draft.proxy_auto_commit,
@@ -563,6 +564,18 @@ export function SettingsModal({
                     checked={draft.include_ledger_in_system}
                     onChange={(e) =>
                       setDraft((c) => ({ ...c, include_ledger_in_system: e.target.checked }))
+                    }
+                  />
+                </label>
+                <label className="toggle-row">
+                  <span>
+                    セッション引き継ぎ（新しいチャットを始めたとき、前のセッションの要約を引き継ぐ。切ると完全に新しい状態から始まります）
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.handover_enabled ?? true}
+                    onChange={(e) =>
+                      setDraft((c) => ({ ...c, handover_enabled: e.target.checked }))
                     }
                   />
                 </label>
