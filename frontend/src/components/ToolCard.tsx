@@ -8,7 +8,9 @@ import {
   FileCode2,
   FilePenLine,
   FilePlus2,
+  Globe,
   Loader2,
+  Search,
   Terminal,
   XCircle,
 } from "lucide-react";
@@ -67,6 +69,10 @@ export function ToolCard({ tool }: { tool: ToolExecutionUI }) {
       <FilePenLine size={14} style={{ color: "var(--ok)" }} />
     ) : tool.name === "run_shell" ? (
       <Terminal size={14} style={{ color: "var(--accent)" }} />
+    ) : tool.name === "web_search" ? (
+      <Search size={14} style={{ color: "var(--accent)" }} />
+    ) : tool.name === "web_fetch" ? (
+      <Globe size={14} style={{ color: "var(--accent)" }} />
     ) : (
       <CheckCircle2 size={14} style={{ color: "var(--ok)" }} />
     );
@@ -77,6 +83,10 @@ export function ToolCard({ tool }: { tool: ToolExecutionUI }) {
       ? String(tool.arguments.path)
       : tool.arguments?.command
       ? String(tool.arguments.command)
+      : tool.arguments?.query
+      ? String(tool.arguments.query)
+      : tool.arguments?.url
+      ? String(tool.arguments.url)
       : "実行中...");
 
   return (

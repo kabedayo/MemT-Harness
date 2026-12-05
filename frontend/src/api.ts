@@ -11,6 +11,7 @@ import type {
   PlanStep,
   ProxyStats,
   ServerLaunchConfig,
+  SessionSearchResult,
   StatusResponse,
 } from "./types";
 
@@ -109,6 +110,15 @@ export async function listSessions(): Promise<ChatSessionSummary[]> {
   if (!resp.ok) throw new Error(await parseError(resp));
   const data = await resp.json();
   return Array.isArray(data.sessions) ? data.sessions : [];
+}
+
+export async function searchSessions(query: string): Promise<SessionSearchResult[]> {
+  const resp = await fetch(`/api/sessions/search?q=${encodeURIComponent(query)}`, {
+    cache: "no-store",
+  });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  const data = await resp.json();
+  return Array.isArray(data.results) ? data.results : [];
 }
 
 export async function createSession(title = "新しいチャット"): Promise<ChatSessionRecord> {

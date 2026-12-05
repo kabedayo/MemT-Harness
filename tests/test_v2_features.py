@@ -17,14 +17,15 @@ def test_multi_model_profiles_and_template_families(tmp_path: Path) -> None:
     mgr = ConfigManager(path=tmp_path / "cfg.json")
     ids = [p.id for p in mgr.config.model_profiles]
     assert "qwen4-35b-memt" in ids
+    assert "gemma-27b-v2-memt" in ids
     assert "qwen35-9b-memt" in ids
 
-    # Switch to Qwen3.5-9B profile
-    updated = mgr.update(ConfigUpdate(active_profile_id="qwen35-9b-memt"))
-    assert updated.active_profile_id == "qwen35-9b-memt"
-    assert updated.llama_server_url == "http://127.0.0.1:18087"
+    # Switch to Gemma 27B v2 profile
+    updated = mgr.update(ConfigUpdate(active_profile_id="gemma-27b-v2-memt"))
+    assert updated.active_profile_id == "gemma-27b-v2-memt"
+    assert updated.llama_server_url == "http://127.0.0.1:18086"
     assert updated.get_active_profile() is not None
-    assert updated.get_active_profile().template_family == "qwen3"  # type: ignore[union-attr]
+    assert updated.get_active_profile().template_family == "gemma"  # type: ignore[union-attr]
 
     # Commit prompt format for Gemma 27B v2 & Qwen3.5-9B
     gemma_prompt = build_single_turn_commit_prompt("好きな色は青", "覚えました。", template_family="gemma")
@@ -128,7 +129,7 @@ async def test_parallel_tools_and_planning_mode(tmp_path: Path) -> None:
     client = ParallelPlanFakeClient()
     cfg = HarnessConfig(
         llama_server_url="http://mock",
-        active_profile_id="qwen35-9b-memt",
+        active_profile_id="gemma-27b-v2-memt",
         workspace_dir=str(tmp_path),
         parallel_tool_calls=True,
         planning_mode=True,
@@ -147,9 +148,9 @@ async def test_parallel_tools_and_planning_mode(tmp_path: Path) -> None:
     assert len(tool_starts) == 3
     assert all(e["parallel"] is True for e in tool_starts)
 
-    # Qwen template used for commit and update_plan excluded from tool digest
+    # Gemma template used for commit and update_plan excluded from tool digest
     assert len(client.commits) == 1
-    assert client.commits[0].startswith("<|im_start|>user\n")
+    assert client.commits[0].startswith("<start_of_turn>user\n")
     assert "update_plan" not in client.commits[0]
     assert "index.html" in client.commits[0]
     assert "game.js" in client.commits[0]
@@ -185,6 +186,7 @@ async def test_openai_proxy_skips_tool_turn_and_lists_models() -> None:
     model_ids = [m["id"] for m in models_resp["data"]]
     assert "memt-active" in model_ids
     assert "qwen4-35b-memt" in model_ids
+    assert "gemma-27b-v2-memt" in model_ids
     assert "qwen35-9b-memt" in model_ids
 
     # Mid-tool-loop turn must NOT trigger commit

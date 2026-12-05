@@ -78,6 +78,14 @@ def summarize_tool_actions(tool_results: list[ToolResult]) -> str:
             cmd_short = (tr.command or "").strip().splitlines()[0][:40]
             status = f"exit {tr.exit_code}" if tr.exit_code is not None else ("ok" if tr.ok else "err")
             parts.append(f"実行:`{cmd_short}`({status})")
+        elif tr.name == "web_search":
+            # 検索結果のスニペットは要約に入れず、クエリだけを残す（衛生ルール）
+            q = str(tr.meta.get("query") or tr.command or "?")
+            parts.append(f"Web検索:\"{q[:40]}\"")
+        elif tr.name == "web_fetch":
+            # 取得本文は要約に入れず、URL だけを残す（衛生ルール）
+            u = str(tr.meta.get("url") or "?")
+            parts.append(f"Web取得:{u[:60]}")
         else:
             parts.append(f"{tr.name}({'ok' if tr.ok else 'err'})")
     if not parts:

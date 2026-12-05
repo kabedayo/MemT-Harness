@@ -308,6 +308,13 @@ def create_app(
     async def api_list_sessions() -> dict[str, Any]:
         return {"sessions": [s.model_dump() for s in sessions.list_summaries()]}
 
+    # NOTE: "/api/sessions/{session_id}" より前に登録すること（"search" が
+    # セッション ID として解釈されないように）。
+    @app.get("/api/sessions/search")
+    async def api_search_sessions(q: str = "", limit: int = 30) -> dict[str, Any]:
+        bounded = max(1, min(100, limit))
+        return {"query": q, "results": sessions.search(q, limit=bounded)}
+
     @app.post("/api/sessions")
     async def api_create_session(body: SessionCreateRequest | None = None) -> dict[str, Any]:
         recent_turns.clear()

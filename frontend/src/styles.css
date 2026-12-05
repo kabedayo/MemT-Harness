@@ -1177,6 +1177,23 @@ textarea {
   color: var(--muted-fg);
 }
 
+.search-excerpt {
+  font-size: 10.5px;
+  color: var(--muted-fg);
+  line-height: 1.45;
+  margin-top: 2px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+
+.search-excerpt-role {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .history-item-actions {
   display: flex;
   align-items: center;

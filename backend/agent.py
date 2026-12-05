@@ -75,6 +75,7 @@ def build_system_prompt(
         "あなたは永続記憶（MemT）を備えた作業・コーディング支援エージェントです。",
         f"現在の作業ディレクトリ: {workspace_dir}",
         "ファイル操作やコマンド実行が必要なときは提供されたツール（read_file, view_image, write_file, edit_file, run_shell）を使って正確に作業してください。",
+        "外部の最新情報や Web ページの内容が必要なときは web_search で検索し、重要な内容は web_fetch で本文を確認してください。検索結果のスニペットだけで断定しないでください。",
         "画像ファイル（レンダリング結果・生成画像・スクリーンショット等）を生成または受け取ったら、その内容をユーザーへ報告する前に、必ず view_image で実際に画像を確認してください。",
         "view_image で確認していない要素については「できている」「含まれている」と報告せず、未確認であることを明示してください。スクリプトやコードの意図と、実際の画像の内容は別物として扱ってください。",
         "大きなファイル（目安5,000字超）を書くときは、1回の write_file で全文を送らないでください。まず先頭部分を通常の write_file で作成し、残りを append=true で数回に分けて追記してください。1回のツールコールが長すぎると JSON が壊れて失敗します。",
@@ -153,7 +154,7 @@ def _parse_tool_arguments(raw_args: str) -> tuple[dict[str, Any], str | None]:
 # (4) 回復イベントを WARNING ログ（journal）に残す。
 MAX_TOOL_CALL_PARSE_RETRIES = 3
 _TOOL_CALL_PARSE_ERROR_MARKER = "failed to parse tool call arguments"
-_KNOWN_TOOL_NAMES = ("write_file", "edit_file", "read_file", "view_image", "run_shell", "update_plan")
+_KNOWN_TOOL_NAMES = ("write_file", "edit_file", "read_file", "view_image", "run_shell", "update_plan", "web_search", "web_fetch")
 
 logger = logging.getLogger(__name__)
 

@@ -65,6 +65,21 @@ export interface ChatSessionSummary {
   memory_slot_id?: string;
 }
 
+export interface SessionSearchMatch {
+  role: string; // "user" | "assistant" | "title"
+  excerpt: string;
+  turn_index?: number;
+}
+
+export interface SessionSearchResult {
+  session_id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+  message_count: number;
+  matches: SessionSearchMatch[];
+}
+
 export interface MemorySlot {
   id: string;
   name: string;

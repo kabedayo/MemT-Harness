@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Brain,
   CheckCircle2,
@@ -13,12 +13,21 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   SlidersHorizontal,
   Sun,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
-import type { ChatSessionSummary, HarnessConfig, MemorySlot, ServerStatus } from "../types";
+import type {
+  ChatSessionSummary,
+  HarnessConfig,
+  MemorySlot,
+  ServerStatus,
+  SessionSearchResult,
+} from "../types";
+import { searchSessions } from "../api";
 
 function formatShortTime(tsSec: number): string {
   const d = new Date(tsSec * 1000);
@@ -114,6 +123,41 @@ export function Sidebar({
   const [newTask, setNewTask] = useState("");
   const stateInputRef = useRef<HTMLInputElement | null>(null);
 
+  // 会話全文検索: 入力がある間は履歴一覧を検索結果に切り替える
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<SessionSearchResult[] | null>(null);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const searching = searchQuery.trim().length > 0;
+
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchResults(null);
+      setSearchLoading(false);
+      return;
+    }
+    setSearchLoading(true);
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const results = await searchSessions(q);
+        if (!cancelled) {
+          setSearchResults(results);
+          setSearchLoading(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setSearchResults([]);
+          setSearchLoading(false);
+        }
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchQuery]);
+
   const ledger = server?.ledger;
   const items = ledger?.items ?? [];
   const memtDisabled = server != null && !server.memt_enabled;
@@ -179,11 +223,85 @@ export function Sidebar({
 
           <div className="section-title" style={{ marginTop: 4 }}>
             <span>チャット履歴</span>
-            <span>{sessions.length} 件</span>
+            <span>
+              {searching
+                ? searchLoading
+                  ? "検索中..."
+                  : `検索結果 ${(searchResults ?? []).length} 件`
+                : `${sessions.length} 件`}
+            </span>
+          </div>
+
+          <div className="input-row" style={{ marginBottom: 4 }}>
+            <Search size={13} style={{ color: "var(--muted-fg)", flexShrink: 0 }} />
+            <input
+              className="text-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="過去の会話を検索..."
+              disabled={busy}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ padding: 3 }}
+                title="検索をクリア"
+                onClick={() => setSearchQuery("")}
+              >
+                <X size={13} />
+              </button>
+            )}
           </div>
 
           <div className="history-list">
-            {sessions.length === 0 ? (
+            {searching ? (
+              searchLoading && searchResults === null ? (
+                <div style={{ fontSize: 11.5, color: "var(--muted-fg)", padding: "6px 6px" }}>
+                  検索中...
+                </div>
+              ) : (searchResults ?? []).length === 0 ? (
+                <div style={{ fontSize: 11.5, color: "var(--muted-fg)", padding: "6px 6px" }}>
+                  一致する会話がありません
+                </div>
+              ) : (
+                (searchResults ?? []).map((r) => {
+                  const isActive = r.session_id === activeSessionId;
+                  return (
+                    <div
+                      key={r.session_id}
+                      className={`history-item ${isActive ? "active" : ""}`}
+                      style={{ alignItems: "flex-start" }}
+                      onClick={() => {
+                        if (!busy && !isActive) onSelectSession(r.session_id);
+                      }}
+                      title={`${r.title}\n更新: ${formatShortTime(r.updated_at)}`}
+                    >
+                      <MessageSquare size={13} style={{ flexShrink: 0, opacity: 0.7, marginTop: 2 }} />
+                      <div className="history-item-meta">
+                        <span className="history-item-title">{r.title}</span>
+                        <span className="history-item-sub">
+                          {formatShortTime(r.updated_at)} · {Math.ceil(r.message_count / 2)}ターン
+                        </span>
+                        {r.matches.map((m, i) => (
+                          <span key={i} className="search-excerpt">
+                            <span className="search-excerpt-role">
+                              {m.role === "user"
+                                ? "あなた"
+                                : m.role === "assistant"
+                                  ? "アシスタント"
+                                  : "タイトル"}
+                              :
+                            </span>{" "}
+                            {m.excerpt}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })
+              )
+            ) : sessions.length === 0 ? (
               <div style={{ fontSize: 11.5, color: "var(--muted-fg)", padding: "6px 6px" }}>
                 まだ履歴がありません
               </div>

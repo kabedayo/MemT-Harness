@@ -49,6 +49,22 @@ def derive_title_from_turns(turns: list[dict[str, Any]], fallback: str = "新し
     return fallback
 
 
+def make_search_excerpt(text: str, query_folded: str, *, before: int = 40, after: int = 90) -> str:
+    """一致箇所の前後を切り出した抜粋を作る（改行・連続空白は1つの空白へ畳む）。"""
+    flat = " ".join(str(text).split())
+    idx = flat.casefold().find(query_folded)
+    if idx < 0:
+        return flat[: before + after] + ("…" if len(flat) > before + after else "")
+    start = max(0, idx - before)
+    end = min(len(flat), idx + len(query_folded) + after)
+    excerpt = flat[start:end]
+    if start > 0:
+        excerpt = "…" + excerpt
+    if end < len(flat):
+        excerpt += "…"
+    return excerpt
+
+
 class SessionStore:
     def __init__(self, sessions_dir: Path = DEFAULT_SESSIONS_DIR) -> None:
         self._dir = sessions_dir
@@ -128,6 +144,60 @@ class SessionStore:
                 continue
         items.sort(key=lambda s: s.updated_at, reverse=True)
         return items[:limit]
+
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 30,
+        per_session_matches: int = 3,
+    ) -> list[dict[str, Any]]:
+        """全セッションのタイトルとメッセージ本文を全文検索する。
+
+        大文字小文字を区別しない部分一致。新しいセッション順に、
+        セッション情報と一致メッセージの抜粋（最大 per_session_matches 件）を返す。
+        """
+        q = (query or "").strip().casefold()
+        if not q:
+            return []
+        results: list[dict[str, Any]] = []
+        for summary in self.list_summaries(limit=500):
+            rec = self.get(summary.id)
+            if rec is None:
+                continue
+            matches: list[dict[str, Any]] = []
+            if q in rec.title.casefold():
+                matches.append(
+                    {"role": "title", "excerpt": make_search_excerpt(rec.title, q)}
+                )
+            for idx, turn in enumerate(rec.turns):
+                if len(matches) >= per_session_matches:
+                    break
+                text = str(turn.get("text") or "")
+                if not text:
+                    continue
+                if q in text.casefold():
+                    matches.append(
+                        {
+                            "role": str(turn.get("role") or ""),
+                            "turn_index": idx,
+                            "excerpt": make_search_excerpt(text, q),
+                        }
+                    )
+            if matches:
+                results.append(
+                    {
+                        "session_id": rec.id,
+                        "title": rec.title,
+                        "created_at": rec.created_at,
+                        "updated_at": rec.updated_at,
+                        "message_count": rec.message_count,
+                        "matches": matches,
+                    }
+                )
+            if len(results) >= limit:
+                break
+        return results
 
     def save_full(
         self,

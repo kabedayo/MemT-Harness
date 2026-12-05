@@ -3,12 +3,20 @@ from __future__ import annotations
 import asyncio
 import base64
 import difflib
+import html as html_lib
+import ipaddress
 import os
+import re
 import signal
+import socket
 import time
+import urllib.parse
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 
 MAX_READ_LINES = 400
@@ -25,6 +33,23 @@ IMAGE_MIME_TYPES = {
 }
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 1024
+
+# --- Web 検索 / 取得ツールの上限値 ---
+# 検索は API キー不要の HTML 版エンドポイントを使う（キー・登録なしで使えるため）。
+# 主軸は Bing HTML 版: DuckDuckGo HTML 版は実測でボット判定（HTTP 202）を返し
+# 実用にならなかったため、DDG はフォールバックに回している。
+WEB_SEARCH_ENDPOINT = "https://html.duckduckgo.com/html/"
+BING_SEARCH_ENDPOINT = "https://www.bing.com/search"
+WEB_SEARCH_MAX_RESULTS = 5
+WEB_SEARCH_TIMEOUT_SEC = 15.0
+WEB_FETCH_TIMEOUT_SEC = 20.0
+WEB_FETCH_MAX_BYTES = 2 * 1024 * 1024
+WEB_FETCH_DEFAULT_CHARS = 8000
+WEB_HTTP_MAX_REDIRECTS = 5
+WEB_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
 
 
 OPENAI_TOOLS: list[dict[str, Any]] = [
@@ -138,6 +163,44 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Web を検索し、上位結果のタイトル・URL・スニペットを返します。最新の情報・外部の事実確認が必要なときに使います。スニペットだけで断定せず、重要な内容は web_fetch で本文を確認してください。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "検索クエリ",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "指定した URL の Web ページ本文テキストを取得します。web_search の結果ページや、内容を確認したいページを読むときに使います。プライベート/ループバック等の内部アドレスにはアクセスできません。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "取得するページの URL（http/https）",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "返す本文の最大文字数（省略時は8000、上限16000）",
+                    },
+                },
+                "required": ["url"],
             },
         },
     },
@@ -653,6 +716,449 @@ def _tool_update_plan(args: dict[str, Any]) -> ToolResult:
     )
 
 
+# --- Web 検索 / 取得ツール ---------------------------------------------------
+# SSRF 対策: 取得先 URL はスキーム確認に加え、ホスト名を解決した先の IP が
+# プライベート/ループバック/リンクローカル等でないことを毎回（リダイレクトの
+# 各ホップでも）確認する。内部アドレス宛ては接続前に拒否する。
+
+
+def _validate_public_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme not in ("http", "https"):
+        raise ToolError(f"http/https の URL のみ許可されています: {raw_url}")
+    if parsed.username or parsed.password:
+        raise ToolError("認証情報を含む URL は許可されていません")
+    host = parsed.hostname
+    if not host:
+        raise ToolError(f"URL のホストが不正です: {raw_url}")
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ToolError(f"ホスト名を解決できませんでした: {host}") from exc
+    if not infos:
+        raise ToolError(f"ホスト名を解決できませんでした: {host}")
+    for info in infos:
+        ip_str = str(info[4][0])
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ToolError(
+                f"内部アドレスへのアクセスは禁止されています: {host} ({ip_str})"
+            )
+    return raw_url
+
+
+async def _http_fetch(
+    url: str, *, timeout_sec: float, max_bytes: int
+) -> tuple[str, int, str, bytes]:
+    """検証付き HTTP GET。(最終URL, ステータス, Content-Type, 本文バイト列) を返す。
+
+    リダイレクトは自動追従せず、各ホップで _validate_public_url を通す。
+    テストでは、この関数を差し替えてモック HTTP として使う。
+    """
+    current = url
+    async with httpx.AsyncClient(
+        timeout=timeout_sec,
+        headers={
+            "User-Agent": WEB_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ja,en;q=0.8",
+        },
+        follow_redirects=False,
+    ) as client:
+        for _ in range(WEB_HTTP_MAX_REDIRECTS + 1):
+            await asyncio.to_thread(_validate_public_url, current)
+            async with client.stream("GET", current) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        return current, resp.status_code, resp.headers.get("content-type", ""), b""
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+                body = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > max_bytes:
+                        break
+                return (
+                    current,
+                    resp.status_code,
+                    resp.headers.get("content-type", ""),
+                    bytes(body),
+                )
+    raise ToolError("リダイレクト回数の上限を超えました")
+
+
+def _decode_body(body: bytes, content_type: str) -> str:
+    charset = "utf-8"
+    m = re.search(r"charset=([\w\-]+)", content_type or "", re.IGNORECASE)
+    if m:
+        charset = m.group(1)
+    try:
+        return body.decode(charset, errors="replace")
+    except (LookupError, UnicodeDecodeError):
+        return body.decode("utf-8", errors="replace")
+
+
+class _DdgResultsParser(HTMLParser):
+    """DuckDuckGo HTML 版の結果一覧（result__a / result__snippet）を取り出す。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, str]] = []
+        self.snippets: list[str] = []
+        self._mode: str | None = None
+        self._href = ""
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "a":
+            return
+        attr = dict(attrs)
+        classes = (attr.get("class") or "").split()
+        if "result__a" in classes:
+            self._mode = "title"
+            self._href = attr.get("href") or ""
+            self._buf = []
+        elif "result__snippet" in classes:
+            self._mode = "snippet"
+            self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._mode:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag != "a" or not self._mode:
+            return
+        text = " ".join("".join(self._buf).split())
+        if self._mode == "title":
+            self.results.append({"title": text, "href": self._href})
+        else:
+            self.snippets.append(text)
+        self._mode = None
+        self._buf = []
+
+
+def _unwrap_ddg_redirect(href: str) -> str:
+    if not href:
+        return ""
+    url = href
+    if url.startswith("//"):
+        url = "https:" + url
+    parsed = urllib.parse.urlparse(url)
+    if "duckduckgo.com" in (parsed.netloc or "") and parsed.path.startswith("/l/"):
+        target = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+        if target:
+            return target
+    return url
+
+
+def _parse_ddg_results(html_text: str, limit: int) -> list[dict[str, str]]:
+    parser = _DdgResultsParser()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+    out: list[dict[str, str]] = []
+    for i, r in enumerate(parser.results):
+        url = _unwrap_ddg_redirect(r["href"])
+        if not url:
+            continue
+        snippet = parser.snippets[i] if i < len(parser.snippets) else ""
+        out.append(
+            {
+                "title": html_lib.unescape(r["title"]) or url,
+                "url": url,
+                "snippet": html_lib.unescape(snippet)[:300],
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+class _BingResultsParser(HTMLParser):
+    """Bing HTML 版の結果一覧（li.b_algo 内の h2>a と caption の p）を取り出す。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, str]] = []
+        self._current: dict[str, Any] | None = None
+        self._li_depth = 0
+        self._in_h2 = False
+        self._mode: str | None = None
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = dict(attrs)
+        classes = (attr.get("class") or "").split()
+        if tag == "li":
+            if self._current is None and "b_algo" in classes:
+                self._current = {"title": "", "href": "", "snippets": []}
+                self._li_depth = 1
+                return
+            if self._current is not None:
+                self._li_depth += 1
+            return
+        if self._current is None:
+            return
+        if tag == "h2":
+            self._in_h2 = True
+        elif tag == "a" and self._in_h2 and not self._current["href"]:
+            self._current["href"] = attr.get("href") or ""
+            self._mode = "title"
+            self._buf = []
+        elif tag == "p":
+            self._mode = "snippet"
+            self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._mode:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._current is None:
+            return
+        if tag == "a" and self._mode == "title":
+            self._current["title"] = " ".join("".join(self._buf).split())
+            self._mode = None
+            self._buf = []
+        elif tag == "p" and self._mode == "snippet":
+            text = " ".join("".join(self._buf).split())
+            if text:
+                self._current["snippets"].append(text)
+            self._mode = None
+            self._buf = []
+        elif tag == "h2":
+            self._in_h2 = False
+        elif tag == "li":
+            self._li_depth -= 1
+            if self._li_depth <= 0:
+                self.results.append(self._current)
+                self._current = None
+                self._in_h2 = False
+                self._mode = None
+                self._buf = []
+
+
+def _unwrap_bing_redirect(href: str) -> str:
+    """Bing の /ck/a リダイレクト（u=a1<Base64URL>）を実 URL へ展開する。"""
+    if not href:
+        return ""
+    parsed = urllib.parse.urlparse(href)
+    if "bing.com" in (parsed.netloc or "") and "/ck/a" in parsed.path:
+        u = urllib.parse.parse_qs(parsed.query).get("u", [""])[0]
+        if u.startswith("a1") and len(u) > 2:
+            payload = u[2:]
+            payload += "=" * (-len(payload) % 4)
+            try:
+                decoded = base64.urlsafe_b64decode(payload.encode("ascii")).decode(
+                    "utf-8", errors="replace"
+                )
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+            except Exception:
+                pass
+    return href
+
+
+def _parse_bing_results(html_text: str, limit: int) -> list[dict[str, str]]:
+    parser = _BingResultsParser()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+    out: list[dict[str, str]] = []
+    for r in parser.results:
+        url = _unwrap_bing_redirect(str(r.get("href") or ""))
+        if not url:
+            continue
+        snippets = [str(s) for s in r.get("snippets") or []]
+        snippet = snippets[0] if snippets else ""
+        out.append(
+            {
+                "title": html_lib.unescape(str(r.get("title") or "")) or url,
+                "url": url,
+                "snippet": html_lib.unescape(snippet)[:300],
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+class _PageTextExtractor(HTMLParser):
+    """HTML からタイトルと本文テキスト（タグ除去）を取り出す。"""
+
+    _SKIP_TAGS = {"script", "style", "noscript", "template", "svg"}
+    _BLOCK_TAGS = {
+        "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+        "br", "section", "article", "header", "footer", "table", "ul", "ol",
+        "blockquote", "pre",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._SKIP_TAGS:
+            self._skip_depth += 1
+        if tag == "title":
+            self._in_title = True
+        if tag in self._BLOCK_TAGS:
+            self.chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        if tag == "title":
+            self._in_title = False
+        if tag in self._BLOCK_TAGS:
+            self.chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+        elif self._skip_depth == 0:
+            self.chunks.append(data)
+
+
+def _extract_page_text(html_text: str) -> tuple[str, str]:
+    parser = _PageTextExtractor()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+    title = " ".join("".join(parser.title_parts).split())
+    lines: list[str] = []
+    for line in "".join(parser.chunks).splitlines():
+        cleaned = " ".join(line.split())
+        if cleaned:
+            lines.append(cleaned)
+    return title, "\n".join(lines)
+
+
+async def _tool_web_search(args: dict[str, Any]) -> ToolResult:
+    query = str(args.get("query", "")).strip()
+    if not query:
+        raise ToolError("query が指定されていません")
+    encoded = urllib.parse.urlencode({"q": query})
+    attempts = [
+        ("bing", f"{BING_SEARCH_ENDPOINT}?{encoded}", _parse_bing_results),
+        ("duckduckgo", f"{WEB_SEARCH_ENDPOINT}?{encoded}", _parse_ddg_results),
+    ]
+    last_error = ""
+    results: list[dict[str, str]] = []
+    engine_used = ""
+    for engine, url, parser in attempts:
+        try:
+            _final_url, status, content_type, body = await _http_fetch(
+                url,
+                timeout_sec=WEB_SEARCH_TIMEOUT_SEC,
+                max_bytes=WEB_FETCH_MAX_BYTES,
+            )
+        except ToolError:
+            raise
+        except Exception as exc:
+            last_error = f"{engine}: {exc}"
+            continue
+        if status != 200:
+            last_error = f"{engine}: HTTP {status}"
+            continue
+        results = parser(_decode_body(body, content_type), WEB_SEARCH_MAX_RESULTS)
+        if results:
+            engine_used = engine
+            break
+        last_error = f"{engine}: 0件"
+    if not results:
+        raise ToolError(f"検索結果を取得できませんでした（{last_error}）")
+    lines = [f'Web検索結果: "{query}" ({len(results)}件)']
+    for i, r in enumerate(results, 1):
+        lines.append(f"{i}. {r['title']}")
+        lines.append(f"   {r['url']}")
+        if r["snippet"]:
+            lines.append(f"   {r['snippet']}")
+    model_out, truncated = _truncate_text("\n".join(lines), MAX_MODEL_OUTPUT_CHARS)
+    return ToolResult(
+        name="web_search",
+        ok=True,
+        command=query,
+        summary=f"Web検索: {query} ({len(results)}件)",
+        model_output=model_out,
+        stdout=model_out,
+        truncated=truncated,
+        meta={
+            "query": query,
+            "count": len(results),
+            "urls": [r["url"] for r in results],
+            "engine": engine_used,
+        },
+    )
+
+
+async def _tool_web_fetch(args: dict[str, Any]) -> ToolResult:
+    raw_url = str(args.get("url", "")).strip()
+    if not raw_url:
+        raise ToolError("url が指定されていません")
+    # 接続前に SSRF 検証（_http_fetch 内でも各ホップで再検証される）
+    await asyncio.to_thread(_validate_public_url, raw_url)
+    raw_max = args.get("max_chars")
+    if raw_max is None:
+        max_chars = WEB_FETCH_DEFAULT_CHARS
+    else:
+        max_chars = max(1000, min(MAX_MODEL_OUTPUT_CHARS, int(raw_max)))
+    try:
+        final_url, status, content_type, body = await _http_fetch(
+            raw_url,
+            timeout_sec=WEB_FETCH_TIMEOUT_SEC,
+            max_bytes=WEB_FETCH_MAX_BYTES,
+        )
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise ToolError(f"ページ取得に失敗しました: {exc}") from exc
+    if status >= 400:
+        raise ToolError(f"ページ取得に失敗しました (HTTP {status}): {raw_url}")
+    text = _decode_body(body, content_type)
+    if "html" in (content_type or "").lower() or text.lstrip().lower().startswith(
+        ("<!doctype", "<html")
+    ):
+        title, page_text = _extract_page_text(text)
+    else:
+        title, page_text = "", text
+    body_out, truncated = _truncate_text(page_text.strip(), max_chars)
+    header = f"[{final_url}]"
+    if title:
+        header += f"\nタイトル: {title}"
+    model_out = (
+        f"{header}\n\n{body_out}" if body_out else f"{header}\n(本文を抽出できませんでした)"
+    )
+    summary_target = title or urllib.parse.urlparse(final_url).netloc or final_url
+    return ToolResult(
+        name="web_fetch",
+        ok=True,
+        summary=f"Web取得: {summary_target}",
+        model_output=model_out,
+        stdout=model_out,
+        truncated=truncated,
+        meta={"url": final_url, "title": title, "status": status},
+    )
+
+
 async def execute_tool(
     name: str,
     args: dict[str, Any],
@@ -675,6 +1181,10 @@ async def execute_tool(
             res = await asyncio.to_thread(_tool_edit_file, args, workspace_dir, restrict_workspace)
         elif name == "run_shell":
             res = await _tool_run_shell(args, workspace_dir, cancel_event=cancel_event)
+        elif name == "web_search":
+            res = await _tool_web_search(args)
+        elif name == "web_fetch":
+            res = await _tool_web_fetch(args)
         elif name == "update_plan":
             res = _tool_update_plan(args)
         else:
@@ -684,7 +1194,9 @@ async def execute_tool(
             name=name,
             ok=False,
             path=str(args.get("path")) if args.get("path") else None,
-            command=str(args.get("command")) if args.get("command") else None,
+            command=str(args.get("command") or args.get("query") or args.get("url"))
+            if (args.get("command") or args.get("query") or args.get("url"))
+            else None,
             summary=f"エラー: {exc}",
             model_output=f"ERROR: {exc}",
         )
@@ -693,7 +1205,9 @@ async def execute_tool(
             name=name,
             ok=False,
             path=str(args.get("path")) if args.get("path") else None,
-            command=str(args.get("command")) if args.get("command") else None,
+            command=str(args.get("command") or args.get("query") or args.get("url"))
+            if (args.get("command") or args.get("query") or args.get("url"))
+            else None,
             summary=f"例外: {exc}",
             model_output=f"ERROR: {type(exc).__name__}: {exc}",
         )
