@@ -16,6 +16,7 @@ from backend.agent import (
     collect_artifacts,
     diff_workspace_snapshots,
     materialize_reference_images,
+    parse_image_inventories,
     parse_image_judgments,
     snapshot_workspace,
 )
@@ -437,9 +438,13 @@ async def test_verification_image_requires_view_and_judgment(tmp_path: Path) -> 
             ("text", "render.png を生成しました。"),
             # 検収: 画像を実物確認せず「問題ありません」とだけ報告 → 差し戻される
             ("text", "検収結果: render.png は問題ありません。"),
-            # 差し戻し後: 実物を見て構造化判定を書く
+            # 差し戻し後: 実物を見て棚卸しと構造化判定を書く
             ("tool", "view_image", {"path": "render.png"}),
-            ("text", "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 色のついた画像\n見えていないもの: なし\n"
+                "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。",
+            ),
         ]
     )
     runner = _make_runner(client, tmp_path)
@@ -467,9 +472,17 @@ async def test_verification_image_judgment_without_viewing_is_blocked(tmp_path: 
             ("tool", "run_shell", {"command": _PNG_CMD}),
             ("text", "render.png を生成しました。"),
             # 判定文だけ書いて実物を見ていない → unviewed で差し戻される
-            ("text", "【画像検収】render.png: OK（描けています）。検収結果: 問題ありません。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 色のついた画像\n見えていないもの: なし\n"
+                "【画像検収】render.png: OK（描けています）。検収結果: 問題ありません。",
+            ),
             ("tool", "view_image", {"path": "render.png"}),
-            ("text", "【画像検収】render.png: OK（実物を確認しました）。検収結果: 問題ありません。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 色のついた画像\n見えていないもの: なし\n"
+                "【画像検収】render.png: OK（実物を確認しました）。検収結果: 問題ありません。",
+            ),
         ]
     )
     runner = _make_runner(client, tmp_path)
@@ -491,7 +504,11 @@ async def test_verification_blank_image_ng_goes_to_fix_round(tmp_path: Path) -> 
             ("text", "シーンを生成しました。"),
             # 検収 1 周目: スクリプト生成画像を実物確認し、単色の空画像と NG 判定
             ("tool", "view_image", {"path": "render.png"}),
-            ("text", "【画像検収】render.png: NG（単色の空画像でした）"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 単色の背景のみ\n見えていないもの: 木、地面\n"
+                "【画像検収】render.png: NG（単色の空画像でした）",
+            ),
             # 差し戻しを受けてスクリプトを直す（修正 → 再検収ラウンドへ）
             (
                 "tool",
@@ -501,7 +518,11 @@ async def test_verification_blank_image_ng_goes_to_fix_round(tmp_path: Path) -> 
             ("text", "スクリプトを直しました。"),
             # 再検収: 直した成果の画像を見直して OK
             ("tool", "view_image", {"path": "render.png"}),
-            ("text", "【画像検収】render.png: OK（木と地面が描けています）。検収結果: 問題ありません。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 木、地面\n見えていないもの: なし\n"
+                "【画像検収】render.png: OK（木と地面が描けています）。検収結果: 問題ありません。",
+            ),
         ]
     )
     runner = _make_runner(client, tmp_path)
@@ -529,7 +550,11 @@ async def test_verification_ng_with_unachieved_note_completes(tmp_path: Path) ->
             ("text", "render.png を生成しました。"),
             ("tool", "view_image", {"path": "render.png"}),
             # NG だが直せない旨を「未達」として正直に明記 → 検収は完了として扱う
-            ("text", "【画像検収】render.png: NG（単色の空画像でした）。この画像は未達です。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 単色の背景のみ\n見えていないもの: 依頼の要素一式\n"
+                "【画像検収】render.png: NG（単色の空画像でした）。この画像は未達です。",
+            ),
         ]
     )
     runner = _make_runner(client, tmp_path)
@@ -707,7 +732,11 @@ async def test_verification_image_check_required_when_step_cap_hit(
             # 上限到達 → 検収へ移行。実物を見ずに報告 → 差し戻される
             ("text", "検収結果: render.png は問題ありません。"),
             ("tool", "view_image", {"path": "render.png"}),
-            ("text", "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 色のついた画像\n見えていないもの: なし\n"
+                "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。",
+            ),
         ]
     )
     runner = _make_runner(client, tmp_path, max_steps=2)
@@ -835,12 +864,18 @@ async def test_verification_reference_placeholder_ng_goes_to_fix_round(
             ("text", "render.png を生成しました。"),
             # 検収: 成果物だけ見て OK と報告 → 参照を見ていないため差し戻される
             ("tool", "view_image", {"path": "render.png"}),
-            ("text", "【画像検収】render.png: OK（道と木と落ち葉があります）。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 道、木、落ち葉\n見えていないもの: なし\n"
+                "【画像検収】render.png: OK（道と木と落ち葉があります）。",
+            ),
             # 差し戻し後: 参照と見比べ、代用表現で再現になっていないと NG 判定
             ("tool", "view_image", {"path": _REF_PATH}),
             ("tool", "view_image", {"path": "render.png"}),
             (
                 "text",
+                "【画像棚卸し】render.png:\n見えているもの: 道、球状の樹冠、色紙状の落ち葉\n"
+                "見えていないもの: 石垣、山並み、霞、質感のある樹冠\n"
                 "【画像検収】render.png: NG（樹冠がファセット球の代用表現で、"
                 "参照写真の楓の質感・密度に届いていない。修正指示: 樹冠は葉の"
                 "集合として作り込み、道の上に覆い被さる構図にする）",
@@ -853,6 +888,8 @@ async def test_verification_reference_placeholder_ng_goes_to_fix_round(
             ("tool", "view_image", {"path": "render.png"}),
             (
                 "text",
+                "【画像棚卸し】render.png:\n見えているもの: 道、葉の集合としての樹冠、落ち葉の絨毯、石垣\n"
+                "見えていないもの: なし\n"
                 "【画像検収】render.png: OK（参照と見比べ、構図と樹冠の作り込みが"
                 "再現できています）。検収結果: 問題ありません。",
             ),
@@ -904,6 +941,7 @@ async def test_verification_reference_viewed_and_ok_passes(tmp_path: Path) -> No
             ("tool", "view_image", {"path": "render.png"}),
             (
                 "text",
+                "【画像棚卸し】render.png:\n見えているもの: 参照どおりの要素一式\n見えていないもの: なし\n"
                 "【画像検収】render.png: OK（参照と見比べ、構図・質感・作り込みが"
                 "再現できています）。検収結果: 問題ありません。",
             ),
@@ -930,7 +968,11 @@ async def test_verification_without_reference_has_no_fidelity_section(
             ("tool", "run_shell", {"command": _PNG_CMD}),
             ("text", "render.png を生成しました。"),
             ("tool", "view_image", {"path": "render.png"}),
-            ("text", "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 色のついた画像\n見えていないもの: なし\n"
+                "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。",
+            ),
         ]
     )
     runner = _make_runner(client, tmp_path)
@@ -939,4 +981,177 @@ async def test_verification_without_reference_has_no_fidelity_section(
     instructions = _verification_instructions(client)
     assert len(instructions) == 1
     assert "参照画像との照合" not in instructions[0]
+    assert _turn_complete(events)["verification"]["status"] == "passed"
+
+
+# --- 棚卸し（visible inventory）による幻覚合格の防止 -------------------------
+# 判定の前に「実際に見えているものだけの棚卸し」を書かせ、棚卸しに無い
+# 要素は「なし＝不足」とする。要求文に石垣・山並みと書かれていても画像に
+# 無ければ NG 側に倒す（要求文からの補完で「含まれている」と報告して
+# OK を出した実例への対策）。
+
+
+def test_parse_image_inventories() -> None:
+    text = (
+        "【画像棚卸し】render.png:\n"
+        "見えているもの: 道、球状の樹冠、緑の土手\n"
+        "見えていないもの: 石垣、山並み、霞\n"
+        "【画像検収】render.png: OK（含まれています）"
+    )
+    assert parse_image_inventories(text) == {"render.png": "石垣、山並み、霞"}
+    assert parse_image_inventories("棚卸しなしの報告") == {}
+
+    ok_text = (
+        "【画像棚卸し】a.png:\n見えているもの: 道、木\n見えていないもの: なし\n"
+        "【画像検収】a.png: OK"
+    )
+    assert parse_image_inventories(ok_text) == {"a.png": "なし"}
+
+
+def test_check_image_verification_inventory_rules() -> None:
+    artifacts = [{"path": "render.png", "kind": "image"}]
+
+    # 棚卸し自体が無い → uninventoried
+    check = check_image_verification(
+        artifacts=artifacts,
+        viewed_images={"render.png"},
+        reply_text="【画像検収】render.png: OK（描けています）",
+        workspace_dir="/ws",
+    )
+    assert check["uninventoried"] == ["render.png"]
+    assert check["inventory_contradictions"] == []
+
+    # 棚卸しで不足を挙げているのに OK → 矛盾として差し戻し対象
+    check = check_image_verification(
+        artifacts=artifacts,
+        viewed_images={"render.png"},
+        reply_text=(
+            "【画像棚卸し】render.png:\n見えているもの: 道、木\n"
+            "見えていないもの: 石垣、山並み\n"
+            "【画像検収】render.png: OK（石垣と山並みも含まれています）"
+        ),
+        workspace_dir="/ws",
+    )
+    assert check["uninventoried"] == []
+    assert check["inventory_contradictions"] == ["render.png"]
+    assert check["failed"] == []
+
+    # 不足が「なし」で OK → 問題なし
+    check = check_image_verification(
+        artifacts=artifacts,
+        viewed_images={"render.png"},
+        reply_text=(
+            "【画像棚卸し】render.png:\n見えているもの: 道、石垣、山並み\n"
+            "見えていないもの: なし\n"
+            "【画像検収】render.png: OK（描けています）"
+        ),
+        workspace_dir="/ws",
+    )
+    assert check["uninventoried"] == []
+    assert check["inventory_contradictions"] == []
+
+    # 不足を挙げて NG → 矛盾ではなく failed（通常の差し戻し）
+    check = check_image_verification(
+        artifacts=artifacts,
+        viewed_images={"render.png"},
+        reply_text=(
+            "【画像棚卸し】render.png:\n見えているもの: 道、木\n"
+            "見えていないもの: 石垣、山並み\n"
+            "【画像検収】render.png: NG（石垣と山並みが無い）"
+        ),
+        workspace_dir="/ws",
+    )
+    assert check["inventory_contradictions"] == []
+    assert check["failed"] == ["render.png"]
+
+
+def test_image_check_notice_lists_inventory_problems() -> None:
+    notice = build_image_check_notice(
+        {
+            "required": ["r.png"],
+            "unviewed": [],
+            "unjudged": [],
+            "failed": [],
+            "unviewed_refs": [],
+            "uninventoried": ["r.png"],
+            "inventory_contradictions": ["r.png"],
+        }
+    )
+    assert "棚卸し" in notice
+    assert "見えていないもの" in notice
+    assert "含まれている" in notice
+
+
+@pytest.mark.asyncio
+async def test_verification_hallucinated_elements_in_request_are_ng(
+    tmp_path: Path,
+) -> None:
+    # 実例の再現: 要求文には石垣・霞んだ山並みとあるが、生成画像には無い。
+    # 検収モデルが棚卸しでは不足を認めながら「含まれている」と OK を出すと、
+    # 矛盾として差し戻される。
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "autumn_scene.png を生成しました。"),
+            ("tool", "view_image", {"path": "render.png"}),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n"
+                "見えているもの: 道、球状の樹冠、緑の平らな土手、灰色の背景\n"
+                "見えていないもの: 石垣、山並み、霞\n"
+                "【画像検収】render.png: OK（石垣と霞んだ山並みも含まれています）",
+            ),
+            # 差し戻し後: 棚卸しどおり NG とし、直せない点は未達として明記する
+            (
+                "text",
+                "【画像棚卸し】render.png:\n"
+                "見えているもの: 道、球状の樹冠、緑の平らな土手、灰色の背景\n"
+                "見えていないもの: 石垣、山並み、霞\n"
+                "【画像検収】render.png: NG（石垣・山並み・霞が画像のどこにも無い）。"
+                "この画像は未達です。",
+            ),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [
+        ev
+        async for ev in runner.run_turn(
+            user_text="石垣と霞んだ山並みのある秋の並木道を再現して"
+        )
+    ]
+
+    blocked = _image_check_events(events)
+    assert len(blocked) == 1
+    assert blocked[0]["inventory_contradictions"] == ["render.png"]
+    assert blocked[0]["failed"] == []
+    notices = _image_check_notices(client)
+    assert any("棚卸しと判定が矛盾" in n for n in notices)
+
+    # NG＋未達の明記で検収は完了として扱われる（幻覚の OK にはならない）
+    assert _turn_complete(events)["verification"]["status"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_verification_missing_inventory_is_blocked(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "render.png を生成しました。"),
+            ("tool", "view_image", {"path": "render.png"}),
+            # 棚卸しなしで判定だけ書く → 差し戻される
+            ("text", "【画像検収】render.png: OK（描けています）。"),
+            (
+                "text",
+                "【画像棚卸し】render.png:\n見えているもの: 色のついた画像\n"
+                "見えていないもの: なし\n"
+                "【画像検収】render.png: OK（描けています）。検収結果: 問題ありません。",
+            ),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="render.png を作って")]
+
+    blocked = _image_check_events(events)
+    assert len(blocked) == 1
+    assert blocked[0]["uninventoried"] == ["render.png"]
     assert _turn_complete(events)["verification"]["status"] == "passed"

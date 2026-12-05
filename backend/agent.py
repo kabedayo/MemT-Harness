@@ -310,6 +310,12 @@ def _parse_error_tool_result(
 # 要素の作り込み）」で判定させる。球体・箱などの代用表現で参照の質感に届いて
 # いないものを要素チェックだけで OK とした失敗ケースへの対策（参照写真の楓並木を
 # 球体樹冠のローポリで「再現した」と報告した事例）。
+# さらに、判定の前に「画像に実際に見えているものだけの棚卸し」
+# （【画像棚卸し】見えているもの／見えていないもの）を書かせ、機械チェックでも
+# 担保する: 棚卸しが無い画像は合格にせず、棚卸しで「見えていないもの」に
+# 要素を挙げた画像を OK と判定したら矛盾として差し戻す。要求文（仕様）から
+# 要素を補完し、画像に無い石垣・山並みを「含まれている」と幻覚で報告して
+# OK を出した実例への対策。
 # ステップ上限で本体が終了したターンも、成果物があれば検収へ移行する
 # （上限で切れたターンが未検収のまま終わる穴への対策。Q5 実走で、成果物が
 # 成立していたのに検収が skipped になった事例）。検収側のステップ消費は
@@ -497,7 +503,13 @@ def build_verification_instruction(
         lines.append("")
         lines.append("■ 画像の実物確認（必須）")
         lines.append("対象画像: " + "、".join(image_paths))
-        lines.append("各画像を view_image で実際に見て、最終報告に画像ごとに次の形式で1行ずつ判定を書いてください:")
+        lines.append("各画像を view_image で実際に見て、判定の前に、画像ごとに「実際に見えているものだけの棚卸し」を次の形式で書いてください:")
+        lines.append("【画像棚卸し】ファイル名:")
+        lines.append("見えているもの: （画像に実際に見えている要素だけを書く。依頼文や参照画像からの推測で補わない）")
+        lines.append("見えていないもの: （依頼・参照画像にあるのに、この画像には見えていない要素。無ければ「なし」）")
+        lines.append("棚卸しは判定の根拠です。棚卸しの「見えているもの」に無い要素を、報告で「含まれている」「再現している」と書いてはいけません。依頼文に書かれている要素でも、画像に見えていなければ「見えていないもの」に入れてください。")
+        lines.append("「見えていないもの」に依頼・参照の要素が入った画像は OK にできません（NG として直すか、最終報告に「未達」を明記してください）。")
+        lines.append("棚卸しの後に、最終報告に画像ごとに次の形式で1行ずつ判定を書いてください:")
         lines.append("【画像検収】ファイル名: OK（依頼どおり描けている）")
         lines.append("【画像検収】ファイル名: NG（理由。例: 単色の空画像だった）")
         lines.append("単色・空・エラー画像・依頼と違う内容は NG です。NG の画像は報告で済ませず、原因を直して再生成し、直した画像を改めて view_image で確認してください。どうしても直せない場合のみ、最終報告にその画像の「未達」を明記してください。")
@@ -508,6 +520,7 @@ def build_verification_instruction(
         lines.append("この依頼には参照画像が添付されています。各参照画像も view_image で実際に見て、成果物の画像と見比べてください。参照画像を見ていない検収は完了しません。")
         lines.append("判定基準は「要素の名前が揃っているか」ではなく「参照の再現度」です。構図・質感・要素の作り込み（密度・形状・素材感・奥行き）を照合してください。")
         lines.append("球体・箱・平坦な色面などの代用表現でごまかし、参照の質感や作り込みに届いていない場合は NG です。要素が「ある」ことだけを理由に OK にしないでください（例: 写真の楓の樹冠をファセット球で代用したものは、木が描けていても再現にはなっていません）。")
+        lines.append("参照画像にある要素が、成果画像の棚卸しの「見えているもの」に無ければ、その要素は「なし＝不足」として扱い、NG 側に倒してください。")
         lines.append("NG の場合は、判定行の理由に「どの要素が・参照と比べてどう不足しているか・どう作り込むべきか」の具体的な修正指示を書き、可能な範囲で自分で直して再生成し、直した画像を参照と改めて見比べてください。どうしても届かない場合のみ、最終報告に「未達」を明記してください。")
         lines.append("OK と判定する場合は、判定行に参照と見比べて何が再現できているか（構図・質感・作り込み）を具体的に書いてください。")
     if any(art["kind"] == "code" for art in artifacts):
@@ -556,6 +569,49 @@ def _judgment_for_image(judgments: dict[str, str], path: str) -> str | None:
     return None
 
 
+_IMAGE_INVENTORY_RE = re.compile(
+    r"【画像棚卸し】\s*(.+?)\s*[:：]\s*\n(.*?)(?=\n【|\Z)", re.DOTALL
+)
+_INVENTORY_MISSING_RE = re.compile(r"見えていないもの\s*[:：]\s*(.+)")
+_NO_MISSING_TOKENS = {"なし", "無し", "ない", "ありません", "特になし", "無し（なし）"}
+
+
+def parse_image_inventories(reply_text: str) -> dict[str, str]:
+    """最終報告の【画像棚卸し】ブロックから、画像ごとの「見えていないもの」欄を取り出す。
+
+    棚卸しは「画像に実際に見えているものだけ」を書かせるための仕掛けで、
+    要求文（仕様）から要素を補完して「含まれている」と幻覚で報告する
+    失敗（石垣・山並みが無い画像に「含まれている」と書いて OK を出した
+    実例）への対策。ブロック自体が無い画像は未棚卸しとして扱う。
+    """
+    inventories: dict[str, str] = {}
+    for m in _IMAGE_INVENTORY_RE.finditer(reply_text or ""):
+        name = m.group(1).strip()
+        mm = _INVENTORY_MISSING_RE.search(m.group(2))
+        inventories[name] = mm.group(1).strip() if mm else ""
+    return inventories
+
+
+def _inventory_for_image(inventories: dict[str, str], path: str) -> str | None:
+    base = Path(path).name
+    for name, missing in inventories.items():
+        if name == path or name == base or Path(name).name == base:
+            return missing
+    return None
+
+
+def _inventory_missing_declared(missing_text: str) -> bool:
+    """棚卸しの「見えていないもの」欄に、実際に欠けている要素が書かれているか。"""
+    t = (missing_text or "").strip().rstrip("。").strip()
+    if not t:
+        return False
+    if t in _NO_MISSING_TOKENS:
+        return False
+    if t.startswith(("なし", "無し", "ありません", "特になし")):
+        return False
+    return True
+
+
 def check_image_verification(
     *,
     artifacts: list[dict[str, str]],
@@ -570,13 +626,19 @@ def check_image_verification(
     成功していない / unjudged: 最終報告に構造化判定が無い /
     failed: NG（単色・空など）と判定された /
     unviewed_refs: 参照画像があるのに、この検収周回で view_image が
-    成功していない参照画像（参照照合が前提の検収では合格にしない）。
+    成功していない参照画像（参照照合が前提の検収では合格にしない） /
+    uninventoried: 最終報告に【画像棚卸し】ブロックが無い /
+    inventory_contradictions: 棚卸しで「見えていないもの」に要素を挙げて
+    いるのに OK と判定された（要求文からの補完＝幻覚合格の形）。
     """
     required = [a["path"] for a in artifacts if a["kind"] == "image"]
     judgments = parse_image_judgments(reply_text)
+    inventories = parse_image_inventories(reply_text)
     unviewed: list[str] = []
     unjudged: list[str] = []
     failed: list[str] = []
+    uninventoried: list[str] = []
+    inventory_contradictions: list[str] = []
     for path in required:
         if _canonical_workspace_path(path, workspace_dir) not in viewed_images:
             unviewed.append(path)
@@ -585,6 +647,11 @@ def check_image_verification(
             unjudged.append(path)
         elif verdict == "NG":
             failed.append(path)
+        missing_field = _inventory_for_image(inventories, path)
+        if missing_field is None:
+            uninventoried.append(path)
+        elif verdict == "OK" and _inventory_missing_declared(missing_field):
+            inventory_contradictions.append(path)
     unviewed_refs: list[str] = []
     if required and reference_images:
         for ref in reference_images:
@@ -596,6 +663,8 @@ def check_image_verification(
         "unjudged": unjudged,
         "failed": failed,
         "unviewed_refs": unviewed_refs,
+        "uninventoried": uninventoried,
+        "inventory_contradictions": inventory_contradictions,
     }
 
 
@@ -624,6 +693,24 @@ def build_image_check_notice(check: dict[str, list[str]]) -> str:
             "参照画像を実際に見て、成果物の画像と見比べてから判定してください。"
             "判定は要素の有無ではなく再現度（構図・質感・要素の作り込み）で行い、"
             "代用表現で参照の質感に届いていなければ NG としてください。"
+        )
+    if check.get("uninventoried"):
+        lines.append("")
+        lines.append("■ 棚卸しが書かれていない画像")
+        lines.extend(f"- {p}" for p in check["uninventoried"])
+        lines.append("判定の前に、画像ごとに次の形式で「実際に見えているものだけの棚卸し」を書いてください:")
+        lines.append("【画像棚卸し】ファイル名:")
+        lines.append("見えているもの: （画像に実際に見えている要素だけ。推測で補わない）")
+        lines.append("見えていないもの: （依頼・参照画像にあるのに画像に見えていない要素。無ければ「なし」）")
+    if check.get("inventory_contradictions"):
+        lines.append("")
+        lines.append("■ 棚卸しと判定が矛盾している画像")
+        lines.extend(f"- {p}" for p in check["inventory_contradictions"])
+        lines.append(
+            "棚卸しの「見えていないもの」に挙げた要素がある画像は OK にできません。"
+            "棚卸しに無い要素を「含まれている」「再現している」と報告しないでください。"
+            "NG として原因を直して再生成するか、どうしても直せない場合は最終報告に"
+            "その画像の「未達」を明記してください。"
         )
     if check["failed"]:
         lines.append("")
@@ -1261,7 +1348,9 @@ class AgentRunner:
                         img_check["unviewed"]
                         or img_check["unjudged"]
                         or img_check["unviewed_refs"]
+                        or img_check["uninventoried"]
                         or (img_check["failed"] and "未達" not in reply_text)
+                        or (img_check["inventory_contradictions"] and "未達" not in reply_text)
                     ):
                         messages.append({"role": "assistant", "content": reply_text})
                         messages.append(
@@ -1282,6 +1371,8 @@ class AgentRunner:
                             "unjudged": img_check["unjudged"],
                             "failed": img_check["failed"],
                             "unviewed_refs": img_check["unviewed_refs"],
+                            "uninventoried": img_check["uninventoried"],
+                            "inventory_contradictions": img_check["inventory_contradictions"],
                         }
                         continue
 
