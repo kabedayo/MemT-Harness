@@ -71,6 +71,14 @@ class ModelProfile(BaseModel):
     name: str
     server_url: str = "http://127.0.0.1:18085"
     template_family: TemplateFamily = "auto"
+    # プロファイル単位の thinking 上書き（None = 全体設定 HarnessConfig.enable_thinking に従う）。
+    # thinking OFF だと SFT 由来の定型拒否に倒れるモデル（例: Uncensored 系）向けに、
+    # プロファイル側で ON を強制できるようにするためのもの。
+    enable_thinking: bool | None = None
+    # プロファイル単位のシステムプロンプト上書き（None/空 = 既定の自動生成プロンプト）。
+    # 固定の指示文ブロックだけを差し替え、ワークスペース一覧・台帳・引き継ぎの
+    # 動的セクションは従来どおり後ろに付く。"{workspace_dir}" は実際のパスに置換される。
+    system_prompt: str | None = None
     launch: ServerLaunchConfig = Field(default_factory=ServerLaunchConfig)
 
 
@@ -189,6 +197,8 @@ class ProfileUpsert(BaseModel):
     name: str
     server_url: str = "http://127.0.0.1:18085"
     template_family: TemplateFamily = "auto"
+    enable_thinking: bool | None = None
+    system_prompt: str | None = None
     launch: ServerLaunchConfig = Field(default_factory=ServerLaunchConfig)
 
 
@@ -310,6 +320,8 @@ class ConfigManager:
             name=item.name.strip() or "Custom MemT",
             server_url=item.server_url.rstrip("/"),
             template_family=item.template_family,
+            enable_thinking=item.enable_thinking,
+            system_prompt=item.system_prompt,
             launch=item.launch,
         )
         prof_dict = prof.model_dump()

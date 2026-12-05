@@ -675,6 +675,53 @@ export function SettingsModal({
                     </select>
                   </div>
 
+                  <div className="field-group">
+                    <span className="field-label">
+                      <span>思考 (thinking) の扱い</span>
+                      <span>OFF だと定型拒否に倒れるモデル向けの上書き</span>
+                    </span>
+                    <select
+                      className="select-input"
+                      value={
+                        editingProfile.enable_thinking == null
+                          ? "inherit"
+                          : editingProfile.enable_thinking
+                            ? "on"
+                            : "off"
+                      }
+                      onChange={(e) =>
+                        setEditingProfile({
+                          ...editingProfile,
+                          enable_thinking:
+                            e.target.value === "inherit" ? null : e.target.value === "on",
+                        })
+                      }
+                    >
+                      <option value="inherit">全体設定に従う</option>
+                      <option value="on">このプロファイルでは常に ON</option>
+                      <option value="off">このプロファイルでは常に OFF</option>
+                    </select>
+                  </div>
+
+                  <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+                    <span className="field-label">
+                      <span>システムプロンプトの上書き</span>
+                      <span>
+                        空欄なら既定の自動生成プロンプト。固定の指示文だけを差し替えます（ワークスペース一覧・台帳は自動で後ろに付きます）。{"{workspace_dir}"}{" "}
+                        は実際のパスに置換されます
+                      </span>
+                    </span>
+                    <textarea
+                      className="text-input"
+                      rows={6}
+                      value={editingProfile.system_prompt ?? ""}
+                      onChange={(e) =>
+                        setEditingProfile({ ...editingProfile, system_prompt: e.target.value })
+                      }
+                      placeholder="例: あなたは作業支援エージェントです。提供されたツールは実際に使える前提で作業してください…"
+                    />
+                  </div>
+
                   <div className="field-group" style={{ gridColumn: "1 / -1" }}>
                     <span className="field-label">接続先 URL（既に別起動しているサーバーに繋ぐ場合）</span>
                     <input

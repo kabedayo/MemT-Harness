@@ -71,6 +71,7 @@ def build_system_prompt(
     planning_mode: bool = True,
     parallel_tool_calls: bool = True,
     handover_summary: str | None = None,
+    base_override: str | None = None,
 ) -> str:
     lines = [
         "あなたは永続記憶（MemT）を備えた作業・コーディング支援エージェントです。",
@@ -85,11 +86,16 @@ def build_system_prompt(
         "過去の記憶（ユーザーの好み・約束事・前提）がある場合は自然に反映してください。",
     ]
 
-    if planning_mode:
+    if base_override and base_override.strip():
+        # プロファイル単位の上書き: 固定の指示文ブロックを丸ごと差し替える。
+        # 動的セクション（ワークスペース一覧・台帳・引き継ぎ）はこの後ろに従来どおり付く。
+        lines = [base_override.strip().replace("{workspace_dir}", workspace_dir)]
+
+    if planning_mode and not (base_override and base_override.strip()):
         lines.append(
             "複数ファイルの作成・ゲーム制作・調査と修正など多段階の作業では、最初に update_plan で短い手順リストを作り、進行に合わせて status を更新してください。"
         )
-    if parallel_tool_calls:
+    if parallel_tool_calls and not (base_override and base_override.strip()):
         lines.append(
             "独立した複数ファイルの読み込みや別ファイルへの書き込みは、1 ステップ内で並列にツール呼び出しして効率化できます。"
         )
@@ -123,6 +129,20 @@ def build_system_prompt(
         lines.append("上記は直前の作業セッションからの引き継ぎ要約です。ユーザーが前の作業の続き・残っている作業・決定事項を尋ねたら、この内容に基づいて正確に答えてください。")
 
     return "\n".join(lines)
+
+
+def resolve_enable_thinking(config: HarnessConfig) -> bool:
+    """生成時の thinking 有効/無効を決める。
+
+    アクティブプロファイルに enable_thinking の上書きがあればそれを優先し、
+    無ければ全体設定 (HarnessConfig.enable_thinking) に従う。
+    一部のモデルは thinking OFF だと定型拒否に倒れるため、プロファイル単位で
+    ON を強制できるようにしてある（他のプロファイルの挙動は変えない）。
+    """
+    profile = config.get_active_profile()
+    if profile is not None and profile.enable_thinking is not None:
+        return profile.enable_thinking
+    return config.enable_thinking
 
 
 def _parse_tool_arguments(raw_args: str) -> tuple[dict[str, Any], str | None]:
@@ -896,6 +916,10 @@ class AgentRunner:
         if ledger:
             yield {"type": "ledger_update", "ledger": ledger}
 
+        base_enable_thinking = resolve_enable_thinking(self.config)
+        active_profile = self.config.get_active_profile()
+        prompt_override = active_profile.system_prompt if active_profile is not None else None
+
         system_prompt = build_system_prompt(
             workspace_dir=self.config.workspace_dir,
             ledger=ledger,
@@ -904,6 +928,7 @@ class AgentRunner:
             planning_mode=self.config.planning_mode,
             parallel_tool_calls=self.config.parallel_tool_calls,
             handover_summary=handover_summary,
+            base_override=prompt_override,
         )
 
         if images:
@@ -1073,7 +1098,7 @@ class AgentRunner:
                         if boost
                         else self.config.max_tokens
                     )
-                    eff_thinking = False if boost else self.config.enable_thinking
+                    eff_thinking = False if boost else base_enable_thinking
                     if boost:
                         boosted_generations += 1
 

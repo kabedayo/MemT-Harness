@@ -34,6 +34,10 @@ export interface ModelProfile {
   name: string;
   server_url: string;
   template_family: TemplateFamily;
+  // thinking のプロファイル単位の上書き (null/未設定 = 全体設定に従う)
+  enable_thinking?: boolean | null;
+  // システムプロンプトのプロファイル単位の上書き (null/空 = 既定の自動生成)
+  system_prompt?: string | null;
   launch: ServerLaunchConfig;
 }
 
