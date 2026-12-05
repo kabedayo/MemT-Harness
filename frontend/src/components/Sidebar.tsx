@@ -835,7 +835,7 @@ export function Sidebar({
                 setWsInput("");
               }}
             >
-              <span className="field-label">作業ディレクトリ</span>
+              <span className="field-label">作業ディレクトリ（共有・既存チャット用）</span>
               <div className="input-row">
                 <input
                   className="text-input mono"
@@ -849,6 +849,23 @@ export function Sidebar({
                 </button>
               </div>
             </form>
+
+            <div className="field-group">
+              <label
+                style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}
+                title="ON のとき、新しいチャットは専用フォルダ（~/.memt-harness/workspaces/<チャットID>/）を使い、他のチャットのファイルが混ざりません。既存チャットの参照先は変わりません"
+              >
+                <input
+                  type="checkbox"
+                  checked={config.per_session_workspace}
+                  disabled={busy}
+                  onChange={async (e) => {
+                    await onUpdateConfig({ per_session_workspace: e.target.checked });
+                  }}
+                />
+                チャットごとに作業ディレクトリを分ける
+              </label>
+            </div>
 
             <form
               className="field-group"

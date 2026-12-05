@@ -206,8 +206,34 @@ def create_app(
         st = await get_client().get_status()
         return st.connected and not st.memt_enabled
 
-    def list_preview_html_files() -> list[str]:
-        root = Path(cfg_mgr.config.workspace_dir).expanduser().resolve()
+    def resolve_session_workspace(session_id: str | None) -> str:
+        """セッションに紐づくワークスペースを返す。
+
+        セッションレコードに記録された workspace_dir が正本。記録が無い／
+        空のセッション（分離導入前など）は共有ワークスペースへフォールバック
+        する（既存セッションの参照先は変えない）。
+        """
+        if session_id:
+            rec = sessions.get(session_id)
+            if rec is not None and (rec.workspace_dir or "").strip():
+                return rec.workspace_dir
+        return cfg_mgr.config.workspace_dir
+
+    def initial_workspace_for_new_session(session_id: str) -> str:
+        """新規セッションへ割り当てるワークスペース。
+
+        per_session_workspace が ON なら専用フォルダを作成して返す。
+        作成に失敗した場合は共有ワークスペースへフォールバックする。
+        """
+        if cfg_mgr.config.per_session_workspace:
+            try:
+                return sessions.allocate_workspace(session_id)
+            except Exception:
+                return cfg_mgr.config.workspace_dir
+        return cfg_mgr.config.workspace_dir
+
+    def list_preview_html_files(root_dir: str | None = None) -> list[str]:
+        root = Path(root_dir or cfg_mgr.config.workspace_dir).expanduser().resolve()
         if not root.exists() or not root.is_dir():
             return []
         ignored = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}
@@ -236,7 +262,7 @@ def create_app(
         return found
 
     @app.get("/api/status")
-    async def api_status() -> dict[str, Any]:
+    async def api_status(session_id: str | None = None) -> dict[str, Any]:
         client = get_client()
         server_status = await client.get_status()
         active_slot = memory_registry.active_for_profile(cfg_mgr.config.active_profile_id)
@@ -246,7 +272,7 @@ def create_app(
             "managed_server": server_mgr.get_info(effective_launch_config()),
             "active_memory": memory_payload(active_slot) if active_slot is not None else None,
             "proxy_stats": oai_proxy.stats.to_dict(),
-            "preview_files": list_preview_html_files(),
+            "preview_files": list_preview_html_files(resolve_session_workspace(session_id)),
             "recent_turns_count": len(recent_turns),
             "busy": turn_lock.locked(),
         }
@@ -386,9 +412,14 @@ def create_app(
         recent_turns.clear()
         rec = sessions.create(
             title=body.title if body else "新しいチャット",
-            workspace_dir=cfg_mgr.config.workspace_dir,
+            workspace_dir="",
             profile_id=cfg_mgr.config.active_profile_id,
         )
+        # ワークスペース割当: 分離 ON なら専用フォルダを作って記録する
+        assigned_ws = initial_workspace_for_new_session(rec.id)
+        stamped_ws = sessions.set_workspace_dir(rec.id, assigned_ws)
+        if stamped_ws is not None:
+            rec = stamped_ws
         # 前セッションの引き継ぎ: 要約が無ければ生成し、新セッションへ差し込む。
         # 要約生成の失敗でセッション作成自体を失敗させない。
         # 設定 handover_enabled が OFF のときは、リクエスト側の指定より優先して引き継がない。
@@ -429,6 +460,14 @@ def create_app(
 
     @app.put("/api/sessions/{session_id}")
     async def api_save_session(session_id: str, body: SessionSaveRequest) -> dict[str, Any]:
+        # ワークスペースはセッション作成時の割当を維持する（保存のたびに
+        # 共有ワークスペースへ巻き戻さない）。レコードが無い新規 ID のときだけ
+        # 作成時と同じ規則で割り当てる。
+        existing = sessions.get(session_id)
+        if existing is not None and (existing.workspace_dir or "").strip():
+            save_workspace_dir = existing.workspace_dir
+        else:
+            save_workspace_dir = initial_workspace_for_new_session(session_id)
         try:
             rec = sessions.save_full(
                 session_id,
@@ -436,7 +475,7 @@ def create_app(
                 plan_steps=body.plan_steps,
                 recent_turns=list(recent_turns),
                 title=body.title,
-                workspace_dir=cfg_mgr.config.workspace_dir,
+                workspace_dir=save_workspace_dir,
                 profile_id=cfg_mgr.config.active_profile_id,
             )
         except ValueError as exc:
@@ -461,12 +500,12 @@ def create_app(
         return {"deleted": True, "id": session_id}
 
     @app.get("/api/preview/files")
-    async def api_preview_files() -> dict[str, Any]:
-        return {"files": list_preview_html_files()}
+    async def api_preview_files(session_id: str | None = None) -> dict[str, Any]:
+        return {"files": list_preview_html_files(resolve_session_workspace(session_id))}
 
     @app.get("/preview/{file_path:path}")
-    async def serve_workspace_preview(file_path: str):
-        root = Path(cfg_mgr.config.workspace_dir).expanduser().resolve()
+    async def serve_workspace_preview(file_path: str, session_id: str | None = None):
+        root = Path(resolve_session_workspace(session_id)).expanduser().resolve()
         rel = file_path or "index.html"
         target = (root / rel).resolve()
         try:
@@ -718,7 +757,17 @@ def create_app(
             async with turn_lock:
                 cancel_event = asyncio.Event()
                 active_cancel_event["event"] = cancel_event
-                runner = AgentRunner(get_client(), cfg_mgr.config)
+                # このセッションのワークスペースでターンを実行する（プロンプトの
+                # ファイル一覧・ファイル操作・検収スナップショットはすべて
+                # config.workspace_dir 経由なので、コピーへ差し替えるだけで閉じる）
+                turn_workspace = resolve_session_workspace(req.session_id)
+                if turn_workspace != cfg_mgr.config.workspace_dir:
+                    runner_config = cfg_mgr.config.model_copy(
+                        update={"workspace_dir": turn_workspace}
+                    )
+                else:
+                    runner_config = cfg_mgr.config
+                runner = AgentRunner(get_client(), runner_config)
 
                 async def watch_disconnect() -> None:
                     while not cancel_event.is_set():
@@ -808,7 +857,7 @@ def create_app(
                                         )
                                     except Exception:
                                         pass
-                            event["preview_files"] = list_preview_html_files()
+                            event["preview_files"] = list_preview_html_files(turn_workspace)
                             event["recent_turns_count"] = len(recent_turns)
                         payload = json.dumps(event, ensure_ascii=False)
                         yield f"data: {payload}\n\n"

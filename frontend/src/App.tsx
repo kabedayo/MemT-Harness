@@ -118,6 +118,17 @@ export function App() {
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const turnsRef = useRef<ChatTurn[]>([]);
   const planStepsRef = useRef<PlanStep[]>([]);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
+  // 表示用ワークスペース: アクティブセッションの専用フォルダ（無ければ共有）
+  const activeWorkspaceDir =
+    sessions.find((s) => s.id === activeSessionId)?.workspace_dir ||
+    config?.workspace_dir ||
+    "";
 
   useEffect(() => {
     turnsRef.current = turns;
@@ -152,7 +163,7 @@ export function App() {
 
   const refreshStatus = useCallback(async () => {
     try {
-      const data = await fetchStatus();
+      const data = await fetchStatus(activeSessionIdRef.current);
       setConfig(data.config);
       setServer(data.server);
       setManagedServer(data.managed_server ?? null);
@@ -754,7 +765,7 @@ export function App() {
       <main className="main-pane">
         <ProgressBar
           progress={progress}
-          workspaceDir={config?.workspace_dir || ""}
+          workspaceDir={activeWorkspaceDir}
           ledger={server?.ledger || null}
           previewOpen={previewOpen}
           previewCount={previewFiles.length}
@@ -762,7 +773,7 @@ export function App() {
             const next = !previewOpen;
             setPreviewOpen(next);
             if (next) {
-              const files = await fetchPreviewFiles();
+              const files = await fetchPreviewFiles(activeSessionId);
               setPreviewFiles(files);
               setSelectedPreviewFile((cur) => (cur && files.includes(cur) ? cur : files[0] || ""));
               setPreviewReloadKey((k) => k + 1);
@@ -836,12 +847,13 @@ export function App() {
               selectedFile={selectedPreviewFile}
               reloadKey={previewReloadKey}
               autoReload={autoReloadPreview}
+              sessionId={activeSessionId}
               onSelectFile={(f) => {
                 setSelectedPreviewFile(f);
                 setPreviewReloadKey((k) => k + 1);
               }}
               onReload={async () => {
-                const files = await fetchPreviewFiles();
+                const files = await fetchPreviewFiles(activeSessionId);
                 setPreviewFiles(files);
                 setPreviewReloadKey((k) => k + 1);
               }}

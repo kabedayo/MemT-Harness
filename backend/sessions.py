@@ -70,6 +70,19 @@ class SessionStore:
         self._dir = sessions_dir
         self._dir.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def workspaces_dir(self) -> Path:
+        """セッション専用ワークスペースの置き場（sessions フォルダの兄弟）。"""
+        return self._dir.parent / "workspaces"
+
+    def allocate_workspace(self, session_id: str) -> str:
+        """セッション専用ワークスペースを作成（既存ならそのまま）してパスを返す。"""
+        if not SAFE_ID_RE.match(session_id):
+            raise ValueError(f"不正なセッション ID です: {session_id}")
+        p = self.workspaces_dir / session_id
+        p.mkdir(parents=True, exist_ok=True)
+        return str(p)
+
     def _path(self, session_id: str) -> Path:
         if not SAFE_ID_RE.match(session_id):
             raise ValueError(f"不正なセッション ID です: {session_id}")
@@ -293,6 +306,17 @@ class SessionStore:
             return None
         rec.handover_summary = handover_summary
         rec.has_handover = bool(handover_summary.strip())
+        self._write_record(rec)
+        return rec
+
+    def set_workspace_dir(self, session_id: str, workspace_dir: str) -> SessionRecord | None:
+        """セッションのワークスペースを記録する（updated_at は変更しない）。"""
+        rec = self.get(session_id)
+        if rec is None:
+            return None
+        if rec.workspace_dir == workspace_dir:
+            return rec
+        rec.workspace_dir = workspace_dir
         self._write_record(rec)
         return rec
 

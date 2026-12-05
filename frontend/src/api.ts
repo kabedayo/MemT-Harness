@@ -27,8 +27,9 @@ async function parseError(resp: Response): Promise<string> {
   return txt || `HTTP ${resp.status}`;
 }
 
-export async function fetchStatus(): Promise<StatusResponse> {
-  const resp = await fetch("/api/status", { cache: "no-store" });
+export async function fetchStatus(sessionId?: string | null): Promise<StatusResponse> {
+  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+  const resp = await fetch(`/api/status${qs}`, { cache: "no-store" });
   if (!resp.ok) throw new Error(await parseError(resp));
   return resp.json();
 }
@@ -181,8 +182,9 @@ export async function clearSessionHistory(): Promise<void> {
   await fetch("/api/session/clear", { method: "POST" });
 }
 
-export async function fetchPreviewFiles(): Promise<string[]> {
-  const resp = await fetch("/api/preview/files", { cache: "no-store" });
+export async function fetchPreviewFiles(sessionId?: string | null): Promise<string[]> {
+  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+  const resp = await fetch(`/api/preview/files${qs}`, { cache: "no-store" });
   if (!resp.ok) return [];
   const data = await resp.json();
   return Array.isArray(data.files) ? data.files : [];

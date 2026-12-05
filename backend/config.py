@@ -131,6 +131,13 @@ class HarnessConfig(BaseModel):
     workspace_dir: str = Field(
         default_factory=lambda: os.environ.get("MEMT_WORKSPACE", str(Path.cwd()))
     )
+    # チャット（セッション）ごとに専用ワークスペースを分けるか（既定 ON）。
+    # ON のとき新規セッションは <データ領域>/workspaces/<session-id>/ を専用に持ち、
+    # プロンプトのファイル一覧・ファイル操作・プレビューの範囲はそこへ閉じる。
+    # OFF のときは従来どおり全セッションが workspace_dir を共有する。
+    # 既存セッションは記録済みの workspace_dir を使い続けるため、この切替で
+    # 既存セッションの参照先は変わらない。
+    per_session_workspace: bool = True
     slot_id: int = Field(default=0, ge=0)
     auto_commit: bool = True
     commit_mode: Literal["template", "model_summary"] = "template"
@@ -169,6 +176,7 @@ class ConfigUpdate(BaseModel):
     llama_server_url: str | None = None
     active_profile_id: str | None = None
     workspace_dir: str | None = None
+    per_session_workspace: bool | None = None
     slot_id: int | None = Field(default=None, ge=0)
     auto_commit: bool | None = None
     commit_mode: Literal["template", "model_summary"] | None = None

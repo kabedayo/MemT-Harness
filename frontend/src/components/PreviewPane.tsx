@@ -5,6 +5,7 @@ export function PreviewPane({
   selectedFile,
   reloadKey,
   autoReload,
+  sessionId,
   onSelectFile,
   onReload,
   onToggleAutoReload,
@@ -14,6 +15,7 @@ export function PreviewPane({
   selectedFile: string;
   reloadKey: number;
   autoReload: boolean;
+  sessionId?: string | null;
   onSelectFile: (file: string) => void;
   onReload: () => void;
   onToggleAutoReload: () => void;
@@ -24,8 +26,9 @@ export function PreviewPane({
     .split("/")
     .map((seg) => encodeURIComponent(seg))
     .join("/");
-  const previewUrl = `/preview/${encodedPath}?t=${reloadKey}`;
-  const rawOpenUrl = `/preview/${encodedPath}`;
+  const sessionQs = sessionId ? `session_id=${encodeURIComponent(sessionId)}` : "";
+  const previewUrl = `/preview/${encodedPath}?t=${reloadKey}${sessionQs ? `&${sessionQs}` : ""}`;
+  const rawOpenUrl = `/preview/${encodedPath}${sessionQs ? `?${sessionQs}` : ""}`;
 
   return (
     <section className="preview-pane">

@@ -123,6 +123,7 @@ export interface HarnessConfig {
   active_profile_id: string;
   model_profiles: ModelProfile[];
   workspace_dir: string;
+  per_session_workspace: boolean;
   slot_id: number;
   auto_commit: boolean;
   commit_mode: "template" | "model_summary";
