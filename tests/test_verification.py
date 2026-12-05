@@ -9,10 +9,13 @@ import pytest
 
 from backend.agent import (
     AgentRunner,
+    build_image_check_notice,
     build_verification_instruction,
+    check_image_verification,
     classify_artifact_kind,
     collect_artifacts,
     diff_workspace_snapshots,
+    parse_image_judgments,
     snapshot_workspace,
 )
 from backend.config import HarnessConfig
@@ -392,3 +395,204 @@ def test_verification_instruction_includes_kind_guidance_and_round_label() -> No
     )
     assert "周回上限なし" in unlimited
     assert "再検収" in unlimited
+
+
+# --- 画像の実物確認（必須化） -------------------------------------------------
+
+# 1x1 transparent PNG（view_image が実際に読み込める実データ）
+_TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+_PNG_CMD = f"printf '{_TINY_PNG_B64}' | base64 -d > render.png"
+
+
+def _image_check_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        e
+        for e in events
+        if e["type"] == "verification" and e["status"] == "image_check_required"
+    ]
+
+
+def _image_check_notices(client: ScriptedClient) -> list[str]:
+    found: list[str] = []
+    for call in client.chat_calls:
+        for msg in call["messages"]:
+            content = msg.get("content")
+            if (
+                msg.get("role") == "user"
+                and isinstance(content, str)
+                and "画像の実物確認が未完了" in content
+                and content not in found
+            ):
+                found.append(content)
+    return found
+
+
+@pytest.mark.asyncio
+async def test_verification_image_requires_view_and_judgment(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "render.png を生成しました。"),
+            # 検収: 画像を実物確認せず「問題ありません」とだけ報告 → 差し戻される
+            ("text", "検収結果: render.png は問題ありません。"),
+            # 差し戻し後: 実物を見て構造化判定を書く
+            ("tool", "view_image", {"path": "render.png"}),
+            ("text", "【画像検収】render.png: OK（依頼どおり描けています）。検収結果: 問題ありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="render.png を作って")]
+
+    blocked = _image_check_events(events)
+    assert len(blocked) == 1
+    assert blocked[0]["unviewed"] == ["render.png"]
+    assert blocked[0]["unjudged"] == ["render.png"]
+    assert len(_image_check_notices(client)) == 1
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["status"] == "passed"
+    assert complete["verification"]["rounds"] == 1
+
+    # commit は 1 回。検収中の view_image（画像確認）は要約へ混ぜない
+    assert len(client.commits) == 1
+    assert "画像確認:render.png" not in client.commits[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_verification_image_judgment_without_viewing_is_blocked(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "render.png を生成しました。"),
+            # 判定文だけ書いて実物を見ていない → unviewed で差し戻される
+            ("text", "【画像検収】render.png: OK（描けています）。検収結果: 問題ありません。"),
+            ("tool", "view_image", {"path": "render.png"}),
+            ("text", "【画像検収】render.png: OK（実物を確認しました）。検収結果: 問題ありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="render.png を作って")]
+
+    blocked = _image_check_events(events)
+    assert len(blocked) == 1
+    assert blocked[0]["unviewed"] == ["render.png"]
+    assert blocked[0]["unjudged"] == []
+    assert _turn_complete(events)["verification"]["status"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_verification_blank_image_ng_goes_to_fix_round(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "write_file", {"path": "make_scene.py", "content": "# 空のシーン\n"}),
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "シーンを生成しました。"),
+            # 検収 1 周目: スクリプト生成画像を実物確認し、単色の空画像と NG 判定
+            ("tool", "view_image", {"path": "render.png"}),
+            ("text", "【画像検収】render.png: NG（単色の空画像でした）"),
+            # 差し戻しを受けてスクリプトを直す（修正 → 再検収ラウンドへ）
+            (
+                "tool",
+                "edit_file",
+                {"path": "make_scene.py", "old_text": "# 空のシーン", "new_text": "# 木と地面を描くシーン"},
+            ),
+            ("text", "スクリプトを直しました。"),
+            # 再検収: 直した成果の画像を見直して OK
+            ("tool", "view_image", {"path": "render.png"}),
+            ("text", "【画像検収】render.png: OK（木と地面が描けています）。検収結果: 問題ありません。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="秋のシーンを作って")]
+
+    blocked = _image_check_events(events)
+    assert len(blocked) == 1
+    assert blocked[0]["failed"] == ["render.png"]
+
+    instructions = _verification_instructions(client)
+    assert len(instructions) == 2
+    assert "画像の実物確認（必須）" in instructions[0]
+    assert "render.png" in instructions[0]
+
+    complete = _turn_complete(events)
+    assert complete["verification"]["rounds"] == 2
+    assert complete["verification"]["status"] == "fixed"
+
+
+@pytest.mark.asyncio
+async def test_verification_ng_with_unachieved_note_completes(tmp_path: Path) -> None:
+    client = ScriptedClient(
+        [
+            ("tool", "run_shell", {"command": _PNG_CMD}),
+            ("text", "render.png を生成しました。"),
+            ("tool", "view_image", {"path": "render.png"}),
+            # NG だが直せない旨を「未達」として正直に明記 → 検収は完了として扱う
+            ("text", "【画像検収】render.png: NG（単色の空画像でした）。この画像は未達です。"),
+        ]
+    )
+    runner = _make_runner(client, tmp_path)
+    events = [ev async for ev in runner.run_turn(user_text="render.png を作って")]
+
+    assert _image_check_events(events) == []
+    assert _turn_complete(events)["verification"]["status"] == "passed"
+
+
+def test_parse_image_judgments() -> None:
+    text = (
+        "結果:\n"
+        "【画像検収】render.png: OK（依頼どおり）\n"
+        "【画像検収】sub/out.jpg: NG（単色の空画像）"
+    )
+    assert parse_image_judgments(text) == {"render.png": "OK", "sub/out.jpg": "NG"}
+    assert parse_image_judgments("判定の記載なし") == {}
+
+
+def test_check_image_verification_classifies_missing_and_failed() -> None:
+    artifacts = [
+        {"path": "render.png", "kind": "image"},
+        {"path": "make.py", "kind": "code"},
+    ]
+    check = check_image_verification(
+        artifacts=artifacts, viewed_images=set(), reply_text="", workspace_dir="/ws"
+    )
+    assert check["required"] == ["render.png"]
+    assert check["unviewed"] == ["render.png"]
+    assert check["unjudged"] == ["render.png"]
+    assert check["failed"] == []
+
+    check = check_image_verification(
+        artifacts=artifacts,
+        viewed_images={"render.png"},
+        reply_text="【画像検収】render.png: NG（単色の空画像）",
+        workspace_dir="/ws",
+    )
+    assert check["unviewed"] == []
+    assert check["unjudged"] == []
+    assert check["failed"] == ["render.png"]
+
+
+def test_image_check_notice_lists_what_is_missing() -> None:
+    notice = build_image_check_notice(
+        {"required": ["r.png"], "unviewed": ["r.png"], "unjudged": ["r.png"], "failed": []}
+    )
+    assert "r.png" in notice
+    assert "view_image" in notice
+    assert "【画像検収】" in notice
+
+
+def test_verification_instruction_includes_image_section() -> None:
+    text = build_verification_instruction(
+        user_text="秋のシーンを描いて",
+        artifacts=[
+            {"path": "render.png", "kind": "image"},
+            {"path": "scene.py", "kind": "code"},
+        ],
+        round_no=1,
+        max_rounds=2,
+        is_recheck=False,
+    )
+    assert "画像の実物確認（必須）" in text
+    assert "【画像検収】" in text
+    assert "render.png" in text
+    # 画像生成スクリプトは再読だけで済ませない旨も入っている
+    assert "実行して生成された画像" in text

@@ -297,6 +297,11 @@ def _parse_error_tool_result(
 # 不一致を直したら再検収する。周回上限は config.verify_max_rounds（0 = 無制限）で、
 # 上限後も修正が続く場合は未検収の可能性を最終報告へ正直に注記する。
 # 既存の view_image ルール（生成画像は見てから報告）は、この検収の中で適用される。
+# 画像の成果物については実物確認を機械的にも強制する: その検収周回の中で
+# view_image が成功し、最終報告に画像ごとの構造化判定（【画像検収】名: OK/NG）が
+# 揃わない限り合格にしない。空・単色などの NG 判定は、「未達」の明記がない限り
+# 報告で済ませず修正へ差し戻す（空の Blender スクリプトが「完走」扱いに
+# なった失敗ケースへの対策）。
 
 ARTIFACT_MUTATION_TOOLS = ("write_file", "edit_file")
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -387,7 +392,7 @@ def collect_artifacts(
 
 
 _VERIFICATION_KIND_GUIDANCE = {
-    "image": "view_image で実際に画像を見て、依頼どおりの内容になっているか確認する",
+    "image": "view_image で実際に画像を見て、依頼どおりの内容になっているか確認する（最終報告に画像ごとの判定を【画像検収】ファイル名: OK/NG の形式で書くこと。実物を見ていない・判定が無い画像があると検収は完了しない）",
     "code": "実行・構文チェック（例: python -m py_compile）・可能ならテストで動作を確認する",
     "text": "read_file で読み直し、依頼の要件（個数・名前・条件など）と食い違いがないか照合する",
 }
@@ -422,12 +427,121 @@ def build_verification_instruction(
         guidance = _VERIFICATION_KIND_GUIDANCE.get(art["kind"], _VERIFICATION_KIND_GUIDANCE["text"])
         lines.append(f"- {art['path']}（{art['kind']}）: {guidance}")
     lines.append("上記以外にも、この作業で run_shell 等により生成・変更された成果物があれば同様に確認してください。")
+    image_paths = [art["path"] for art in artifacts if art["kind"] == "image"]
+    if image_paths:
+        lines.append("")
+        lines.append("■ 画像の実物確認（必須）")
+        lines.append("対象画像: " + "、".join(image_paths))
+        lines.append("各画像を view_image で実際に見て、最終報告に画像ごとに次の形式で1行ずつ判定を書いてください:")
+        lines.append("【画像検収】ファイル名: OK（依頼どおり描けている）")
+        lines.append("【画像検収】ファイル名: NG（理由。例: 単色の空画像だった）")
+        lines.append("単色・空・エラー画像・依頼と違う内容は NG です。NG の画像は報告で済ませず、原因を直して再生成し、直した画像を改めて view_image で確認してください。どうしても直せない場合のみ、最終報告にその画像の「未達」を明記してください。")
+    if any(art["kind"] == "code" for art in artifacts):
+        lines.append("画像を生成するスクリプト（Blender のレンダリング等）が成果物にある場合は、スクリプトを読み直すだけでなく、実際に実行して生成された画像も view_image で確認してください（生成された画像も上記の実物確認の対象です）。")
     lines.append("")
     lines.append("■ 進め方")
     lines.append("1. 成果物を上記の方法で実際に確認する（推測で済ませない）。")
     lines.append("2. 依頼と食い違う点があれば、報告の前に自分で直し、直した箇所を再確認する。")
     lines.append("3. 直しきれない点・確認できなかった点は、最終報告に「未達」として正直に書く（できたことにしない）。")
     lines.append("4. 最終報告には検収結果（何を確認したか／何を直したか／未達があるか）を必ず含める。")
+    return "\n".join(lines)
+
+
+_IMAGE_JUDGMENT_RE = re.compile(r"【画像検収】\s*(.+?)\s*[:：]\s*(OK|NG)", re.IGNORECASE)
+
+
+def _canonical_workspace_path(path: str, workspace_dir: str) -> str:
+    """成果物パスとツール結果のパスを比較可能な形へ寄せる。
+
+    ツール結果の path はワークスペース内なら相対パス、スナップショット差分も
+    相対パスで返る。絶対パスで来た場合はワークスペース相対へ変換して揃える。
+    """
+    p = Path(path)
+    if p.is_absolute():
+        ws = Path(workspace_dir).expanduser().resolve()
+        try:
+            return str(p.resolve().relative_to(ws))
+        except ValueError:
+            return str(p)
+    return str(p)
+
+
+def parse_image_judgments(reply_text: str) -> dict[str, str]:
+    """最終報告から【画像検収】名: OK/NG の構造化判定を取り出す。"""
+    judgments: dict[str, str] = {}
+    for m in _IMAGE_JUDGMENT_RE.finditer(reply_text or ""):
+        judgments[m.group(1).strip()] = m.group(2).upper()
+    return judgments
+
+
+def _judgment_for_image(judgments: dict[str, str], path: str) -> str | None:
+    base = Path(path).name
+    for name, verdict in judgments.items():
+        if name == path or name == base or Path(name).name == base:
+            return verdict
+    return None
+
+
+def check_image_verification(
+    *,
+    artifacts: list[dict[str, str]],
+    viewed_images: set[str],
+    reply_text: str,
+    workspace_dir: str,
+) -> dict[str, list[str]]:
+    """画像成果物の実物確認状況を機械判定する。
+
+    required: 検収対象の画像 / unviewed: この検収周回で view_image が
+    成功していない / unjudged: 最終報告に構造化判定が無い /
+    failed: NG（単色・空など）と判定された。
+    """
+    required = [a["path"] for a in artifacts if a["kind"] == "image"]
+    judgments = parse_image_judgments(reply_text)
+    unviewed: list[str] = []
+    unjudged: list[str] = []
+    failed: list[str] = []
+    for path in required:
+        if _canonical_workspace_path(path, workspace_dir) not in viewed_images:
+            unviewed.append(path)
+        verdict = _judgment_for_image(judgments, path)
+        if verdict is None:
+            unjudged.append(path)
+        elif verdict == "NG":
+            failed.append(path)
+    return {
+        "required": required,
+        "unviewed": unviewed,
+        "unjudged": unjudged,
+        "failed": failed,
+    }
+
+
+def build_image_check_notice(check: dict[str, list[str]]) -> str:
+    """画像の実物確認が揃っていないときの差し戻し通知文を組み立てる。"""
+    lines = [
+        "【システム通知: 画像の実物確認が未完了です】検収を完了できません。",
+        "以下を解消してから、最終報告をしてください。",
+    ]
+    if check["unviewed"]:
+        lines.append("")
+        lines.append("■ まだ view_image で見ていない画像")
+        lines.extend(f"- {p}" for p in check["unviewed"])
+    if check["unjudged"]:
+        lines.append("")
+        lines.append("■ 最終報告に判定が書かれていない画像")
+        lines.extend(f"- {p}" for p in check["unjudged"])
+        lines.append("判定は画像ごとに1行ずつ、次の形式で書いてください:")
+        lines.append("【画像検収】ファイル名: OK（依頼どおり描けている）")
+        lines.append("【画像検収】ファイル名: NG（理由）")
+    if check["failed"]:
+        lines.append("")
+        lines.append("■ NG（不合格）と判定された画像")
+        lines.extend(f"- {p}" for p in check["failed"])
+        lines.append(
+            "NG の画像は報告で済ませず、原因を直して再生成し、直した画像を view_image で"
+            "再確認してください。どうしても直せない場合は、最終報告にその画像の「未達」を"
+            "明記してください（未達が明記されていれば検収は完了として扱います）。"
+        )
     return "\n".join(lines)
 
 
@@ -653,6 +767,9 @@ class AgentRunner:
         verify_any_fixes = False
         verify_commit_boundary: int | None = None
         verify_status = "skipped"  # skipped / passed / fixed / incomplete
+        # 現在の検収周回で view_image が成功した画像（正規化パス）。
+        # 周回が進むごとにリセットし、「その周回で実物を見た」ことの証跡にする。
+        verify_viewed_images: set[str] = set()
 
         try:
             for step in range(1, self.config.max_steps + 1):
@@ -861,6 +978,7 @@ class AgentRunner:
                         verify_commit_boundary = len(tool_results)
                         verify_rounds_used = 1
                         verify_mutations_in_round = 0
+                        verify_viewed_images = set()
                         messages.append({"role": "assistant", "content": reply_text})
                         messages.append(
                             {
@@ -897,6 +1015,7 @@ class AgentRunner:
                             # 直した成果物は再検収する
                             verify_rounds_used += 1
                             verify_mutations_in_round = 0
+                            verify_viewed_images = set()
                             artifacts = collect_artifacts(
                                 tool_results,
                                 diff_workspace_snapshots(
@@ -940,6 +1059,47 @@ class AgentRunner:
                         )
                         verify_status = "incomplete"
                         break
+
+                    # 画像成果物がある場合、この周回での実物確認（view_image 成功）と
+                    # 画像ごとの構造化判定が揃うまで合格にしない。NG 判定は「未達」の
+                    # 明記がない限り、報告で済ませず修正へ差し戻す。
+                    img_check = check_image_verification(
+                        artifacts=collect_artifacts(
+                            tool_results,
+                            diff_workspace_snapshots(
+                                workspace_snapshot_before,
+                                snapshot_workspace(self.config.workspace_dir),
+                            ),
+                        ),
+                        viewed_images=verify_viewed_images,
+                        reply_text=reply_text,
+                        workspace_dir=self.config.workspace_dir,
+                    )
+                    if img_check["required"] and (
+                        img_check["unviewed"]
+                        or img_check["unjudged"]
+                        or (img_check["failed"] and "未達" not in reply_text)
+                    ):
+                        messages.append({"role": "assistant", "content": reply_text})
+                        messages.append(
+                            {"role": "user", "content": build_image_check_notice(img_check)}
+                        )
+                        yield {
+                            "type": "phase",
+                            "phase": "verifying",
+                            "step": step,
+                            "detail": "検収: 画像の実物確認が未完了のため差し戻し中...",
+                        }
+                        yield {
+                            "type": "verification",
+                            "status": "image_check_required",
+                            "round": verify_rounds_used,
+                            "max_rounds": self.config.verify_max_rounds,
+                            "unviewed": img_check["unviewed"],
+                            "unjudged": img_check["unjudged"],
+                            "failed": img_check["failed"],
+                        }
+                        continue
 
                     final_reply = reply_text
                     verify_status = "fixed" if verify_any_fixes else "passed"
@@ -1001,6 +1161,13 @@ class AgentRunner:
                     if verify_triggered and tr.ok and tr.name in ARTIFACT_MUTATION_TOOLS:
                         # 検収ラウンド中のファイル修正 = 直し作業。再検収の要否判定に使う。
                         verify_mutations_in_round += 1
+                    if verify_triggered and tr.ok and tr.name == "view_image" and tr.path:
+                        # 検収中の実物確認を記録する（合格判定の機械チェック用）。
+                        # view_image の結果自体は commit 要約へ混ぜない（既存の衛生どおり、
+                        # 境界後のツール結果は修正系以外コミット対象外）。
+                        verify_viewed_images.add(
+                            _canonical_workspace_path(tr.path, self.config.workspace_dir)
+                        )
                     if tr.name == "update_plan" and tr.ok and isinstance(tr.meta.get("steps"), list):
                         yield {"type": "plan_update", "steps": tr.meta["steps"]}
                     yield {
