@@ -162,5 +162,7 @@ async def test_real_client_gives_up_after_retries(
     print("chat_posts:", StubHandler.chat_posts)
     print("recovering count:", len(recovering))
     assert errors, "上限到達時はエラーで終わるはず"
-    assert StubHandler.chat_posts == 4  # 初回 + リトライ3回
-    assert len(recovering) == 3
+    # 本番実文は「巨大ツールコール」クラス (column 11955 + last read) のため
+    # 専用予算: 初回 + リトライ5回 (2026-12-06 変更)
+    assert StubHandler.chat_posts == 6
+    assert len(recovering) == 5

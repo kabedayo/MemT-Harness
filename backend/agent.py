@@ -63,6 +63,19 @@ def scan_workspace_tree(workspace_dir: str, max_entries: int = 40, max_depth: in
     return entries
 
 
+# 分割書き込みルール: 全プロファイル・全ターンで常時システムプロンプトへ
+# 注入する（ユーザー操作不要）。巨大なツールコールは生成側で JSON が壊れて
+# ツール実行前に死ぬため (2026-12-06 本番事象)、生成前に上限を宣言する。
+CHUNKED_WRITE_RULE = (
+    "【分割書き込みルール（常時適用）】ファイル書き込みのツールコールは、"
+    "1 回の content を 3000 字以内 / 80 行以内に収めること。"
+    "それを超えるファイルは write_file_chunk を使い、mode=start で開始し、"
+    "mode=append で 1 チャンクずつ追記し、mode=finish で確定すること。"
+    "チャンクを送るターンは、1 レスポンスに write_file_chunk を 1 コールだけ送ること。"
+    "大きな内容を 1 回の write_file に詰め込んではならない（JSON が壊れて失敗する）。"
+)
+
+
 def build_system_prompt(
     workspace_dir: str,
     ledger: dict[str, Any] | None = None,
@@ -80,7 +93,7 @@ def build_system_prompt(
         "外部の最新情報や Web ページの内容が必要なときは web_search で検索し、重要な内容は web_fetch で本文を確認してください。検索結果のスニペットだけで断定しないでください。",
         "画像ファイル（レンダリング結果・生成画像・スクリーンショット等）を生成または受け取ったら、その内容をユーザーへ報告する前に、必ず view_image で実際に画像を確認してください。",
         "view_image で確認していない要素については「できている」「含まれている」と報告せず、未確認であることを明示してください。スクリプトやコードの意図と、実際の画像の内容は別物として扱ってください。",
-        "大きなファイル（目安5,000字超）を書くときは、1回の write_file で全文を送らないでください。まず先頭部分を通常の write_file で作成し、残りを append=true で数回に分けて追記してください。1回のツールコールが長すぎると JSON が壊れて失敗します。",
+        CHUNKED_WRITE_RULE,
         "成果物（ファイルの作成・変更、コマンド実行による生成物など）がある作業では、最終報告の前に自動で検収ステップが入ります。検収では元の依頼と成果物を突き合わせ、不一致があれば報告前に直し、直しきれない点は「未達」として正直に報告してください。",
         "ツール不要な質問・会話・約束事の共有には、ツールを呼ばずに簡潔かつ丁寧に回答してください。",
         "過去の記憶（ユーザーの好み・約束事・前提）がある場合は自然に反映してください。",
@@ -89,7 +102,8 @@ def build_system_prompt(
     if base_override and base_override.strip():
         # プロファイル単位の上書き: 固定の指示文ブロックを丸ごと差し替える。
         # 動的セクション（ワークスペース一覧・台帳・引き継ぎ）はこの後ろに従来どおり付く。
-        lines = [base_override.strip().replace("{workspace_dir}", workspace_dir)]
+        # ただし分割書き込みルールだけは上書き時も常時注入する（安全機構のため）。
+        lines = [base_override.strip().replace("{workspace_dir}", workspace_dir), CHUNKED_WRITE_RULE]
 
     if planning_mode and not (base_override and base_override.strip()):
         lines.append(
@@ -231,8 +245,44 @@ def _parse_tool_arguments(raw_args: str) -> tuple[dict[str, Any], str | None]:
 #     合算し、誘導文も同じエスカレーションで強める、
 # (4) 回復イベントを WARNING ログ（journal）に残す。
 MAX_TOOL_CALL_PARSE_RETRIES = 3
+# 巨大ツールコール起因の破損は別枠: 同じ大きさの再送を繰り返しても直らない
+# ため、分割前提で多めに回復機会を与える（通常の破損は従来どおり 3 回）。
+MAX_OVERSIZED_TOOL_CALL_PARSE_RETRIES = 5
+# サーバーエラー文中の column がこの値を超え、かつファイル書き込み系の
+# 形跡（ツール名 / content / last read 抜粋）がある場合を「巨大」判定する。
+# column だけでは判定しない（小さな破損の既存テスト・既存挙動を変えないため）。
+OVERSIZED_PARSE_COLUMN = 6000
+
+
+def _is_oversized_parse_failure(raw: str) -> bool:
+    """パース失敗が巨大なファイル書き込みツールコール起因らしいか判定する。"""
+    text = raw or ""
+    low = text.lower()
+    column = _parse_error_column(text)
+    has_write_marker = (
+        "write_file" in low
+        or "edit_file" in low
+        or '"content"' in low
+        or "last read" in low
+    )
+    if column is not None and column > OVERSIZED_PARSE_COLUMN and has_write_marker:
+        return True
+    # エラー文自体が巨大（生の引数をそのまま含むハーネス側エラー等）
+    return len(text) > OVERSIZED_PARSE_COLUMN and has_write_marker
+
+
+def _oversized_split_guidance() -> str:
+    """巨大ツールコール破損専用の分割指示。汎用の誘導とは文面を明確に変える。"""
+    return (
+        "【巨大ツールコールの分割指示】直前のツールコールは大きすぎたため、同じ内容・同じ大きさで再送してはいけません。"
+        "ファイルの内容は write_file_chunk で分割してください: mode=start で最初のチャンクだけを送り、"
+        "以降は mode=append で 1 チャンクずつ送り、最後に mode=finish で確定します。"
+        "1 チャンクは 80 行以内 / 3000 字以内に収め、1 レスポンスに送るチャンクは 1 つだけにしてください。"
+        "今回はまずチャンク 1 (start) だけを送ってください。"
+        "append=true での追記でも構いませんが、その場合も 1 回 80 行以内 / 3000 字以内を守ってください。"
+    )
 _TOOL_CALL_PARSE_ERROR_MARKER = "failed to parse tool call arguments"
-_KNOWN_TOOL_NAMES = ("write_file", "edit_file", "read_file", "view_image", "run_shell", "update_plan", "web_search", "web_fetch")
+_KNOWN_TOOL_NAMES = ("write_file", "write_file_chunk", "edit_file", "read_file", "view_image", "run_shell", "update_plan", "web_search", "web_fetch")
 
 logger = logging.getLogger(__name__)
 
@@ -469,6 +519,8 @@ def _build_parse_failure_feedback(
     level: int | None = None,
     same_failure_column: int | None = None,
     truncated: bool = False,
+    oversized: bool | None = None,
+    max_retries: int | None = None,
 ) -> str:
     """自動回復時に会話へ差し込むフィードバック文を組み立てる。
 
@@ -478,6 +530,12 @@ def _build_parse_failure_feedback(
     truncated の場合は生成が途中で打ち切られた形跡がある旨を添える。
     """
     raw = str(exc)
+    if oversized is None:
+        oversized = _is_oversized_parse_failure(raw)
+    if max_retries is None:
+        max_retries = (
+            MAX_OVERSIZED_TOOL_CALL_PARSE_RETRIES if oversized else MAX_TOOL_CALL_PARSE_RETRIES
+        )
     tool_name: str | None = None
     m = re.search(r'"name"\s*:\s*"([A-Za-z_][A-Za-z0-9_]*)"', raw)
     if m:
@@ -505,8 +563,14 @@ def _build_parse_failure_feedback(
             "同じ内容をそのまま再送しても同じ結果になります。"
             "破損箇所を含む部分は、さらに小さく分割するか、書き方自体を変えてください。"
         )
+    if oversized:
+        return (
+            f"【システム通知: ツールコールの自動回復 {attempt}/{max_retries} 回目】"
+            f"{detail}。{same_note}"
+            f"{_oversized_split_guidance()}その方法で作業を続行してください。"
+        )
     return (
-        f"【システム通知: ツールコールの自動回復 {attempt}/{MAX_TOOL_CALL_PARSE_RETRIES} 回目】"
+        f"【システム通知: ツールコールの自動回復 {attempt}/{max_retries} 回目】"
         f"{detail}。{same_note}"
         f"{_escalation_guidance(level)}その方法で作業を続行してください。"
     )
@@ -521,7 +585,9 @@ def _parse_error_tool_result(
     サーバー側 500 の回復フィードバックと同じ物差しで誘導を強める。
     """
     guidance = ""
-    if tool_name in ("write_file", "edit_file") or len(raw_args) > 4000:
+    if len(raw_args) > OVERSIZED_PARSE_COLUMN:
+        guidance = "\n（注意: " + _oversized_split_guidance() + "）"
+    elif tool_name in ("write_file", "write_file_chunk", "edit_file") or len(raw_args) > 4000:
         trunc_note = ""
         if _looks_like_truncation(parse_err):
             trunc_note = "生成が途中で打ち切られた形跡があります。"
@@ -573,7 +639,7 @@ def _parse_error_tool_result(
 # 生成・ツール実行を許可する。0 = 無制限）。周回上限（verify_max_rounds）に
 # 加えて、検収側の暴走を防ぐための天井。
 
-ARTIFACT_MUTATION_TOOLS = ("write_file", "edit_file")
+ARTIFACT_MUTATION_TOOLS = ("write_file", "write_file_chunk", "edit_file")
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 CODE_SUFFIXES = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".html", ".htm", ".css", ".scss",
@@ -1068,7 +1134,7 @@ class AgentRunner:
                         cancel_event=cancel_event,
                     )
                     return call_id, tool_name, tr
-            if tool_name in ("write_file", "edit_file") and parsed_args.get("path"):
+            if tool_name in ("write_file", "write_file_chunk", "edit_file") and parsed_args.get("path"):
                 key = str(Path(self.config.workspace_dir, str(parsed_args["path"])).resolve())
                 lock = path_locks.setdefault(key, asyncio.Lock())
                 async with lock:
@@ -1502,6 +1568,12 @@ class AgentRunner:
                         parse_retries += 1
                         server_parse_failures_total += 1
                         parse_failure_counter[0] += 1
+                        oversized_failure = _is_oversized_parse_failure(str(exc))
+                        retry_budget = (
+                            MAX_OVERSIZED_TOOL_CALL_PARSE_RETRIES
+                            if oversized_failure
+                            else MAX_TOOL_CALL_PARSE_RETRIES
+                        )
                         column = _parse_error_column(str(exc))
                         same_column = (
                             column
@@ -1511,24 +1583,28 @@ class AgentRunner:
                         )
                         if column is not None:
                             last_server_failure_column = column
-                        if parse_retries > MAX_TOOL_CALL_PARSE_RETRIES:
+                        if parse_retries > retry_budget:
                             logger.error(
                                 "tool-call parse recovery exhausted: turn=%s step=%s "
-                                "attempts=%s total_failures=%s column=%s same_column=%s",
+                                "attempts=%s total_failures=%s column=%s same_column=%s oversized=%s",
                                 turn_id,
                                 step,
-                                MAX_TOOL_CALL_PARSE_RETRIES,
+                                retry_budget,
                                 parse_failure_counter[0],
                                 column,
                                 same_column is not None,
+                                oversized_failure,
                             )
                             raise RuntimeError(
                                 f"{exc}"
                                 f"（ツールコール JSON 破損の自動回復を "
-                                f"{MAX_TOOL_CALL_PARSE_RETRIES} 回試行しましたが、"
+                                f"{retry_budget} 回試行しましたが、"
                                 "回復できませんでした）"
                             ) from exc
                         level = min(parse_failure_counter[0], 3)
+                        # 巨大コールでも温度エスカレーション自体は維持する
+                        # (同一出力の決定論的再現を崩すため)。ただし温度だけに
+                        # 頼らず、フィードバック側で分割を強制するのが本対策。
                         retry_temperature = _retry_temperature(
                             agent_sampling["temperature"], parse_retries
                         )
@@ -1536,11 +1612,11 @@ class AgentRunner:
                         logger.warning(
                             "tool-call parse recovery: turn=%s step=%s attempt=%s/%s "
                             "level=%s total_failures=%s column=%s same_column=%s "
-                            "truncated=%s retry_temperature=%s next_boost=%s",
+                            "truncated=%s retry_temperature=%s next_boost=%s oversized=%s",
                             turn_id,
                             step,
                             parse_retries,
-                            MAX_TOOL_CALL_PARSE_RETRIES,
+                            retry_budget,
                             level,
                             parse_failure_counter[0],
                             column,
@@ -1548,6 +1624,7 @@ class AgentRunner:
                             truncated,
                             retry_temperature,
                             max(pending_boost, parse_retries),
+                            oversized_failure,
                         )
                         messages.append(
                             {
@@ -1558,6 +1635,8 @@ class AgentRunner:
                                     level=level,
                                     same_failure_column=same_column,
                                     truncated=truncated,
+                                    oversized=oversized_failure,
+                                    max_retries=retry_budget,
                                 ),
                             }
                         )
@@ -1567,7 +1646,7 @@ class AgentRunner:
                             "step": step,
                             "detail": (
                                 f"ステップ {step}: ツールコールの JSON 破損を検知し、"
-                                f"自動回復を試行中 ({parse_retries}/{MAX_TOOL_CALL_PARSE_RETRIES})"
+                                f"自動回復を試行中 ({parse_retries}/{retry_budget})"
                             ),
                         }
                         continue
@@ -1980,7 +2059,7 @@ class AgentRunner:
             if final_reply
             else ""
         )
-        files_modified = any(tr.ok and tr.name in ("write_file", "edit_file") for tr in tool_results)
+        files_modified = any(tr.ok and tr.name in ("write_file", "write_file_chunk", "edit_file") for tr in tool_results)
 
         gen_tps: float | None = None
         if total_predicted_n > 0 and total_predicted_ms > 0:

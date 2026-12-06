@@ -178,11 +178,13 @@ async def test_incident_sequence_persistent_server_failure(tmp_path: Path) -> No
     print("chat_calls:", len(client.chat_calls))
     print("recovering count:", len(recovering))
     assert errors, "上限到達時はエラーで終わるはず"
-    # step4 の試行は 初回 + リトライ3回 = 4回のはず
-    assert len(client.chat_calls) == 3 + 4
+    # step4 の試行は 初回 + リトライ5回 = 6回のはず
+    # (2026-12-06 変更: 本事象は column 11955 + last read 抜粋から
+    # 「巨大ツールコール」クラスに判定され、専用予算 5 回が適用される)
+    assert len(client.chat_calls) == 3 + 6
     # 諦める場合も、回復を試みた回数が最終エラーに残る
     assert "自動回復" in errors[0]["message"]
-    assert "3 回試行" in errors[0]["message"]
+    assert "5 回試行" in errors[0]["message"]
 
 
 def _feedbacks(client: IncidentClient) -> list[str]:
@@ -229,13 +231,14 @@ async def test_recovery_raises_temperature_and_escalates(
     fbs = _feedbacks(client)
     # 呼び出し5回目の messages に 1回目フィードバック、6回目に 1・2 回目が入る
     assert len(fbs) >= 3
-    # ハーネス側失敗（step3）が合算されるため、サーバー側1回目のフィードバックは
-    # 既にエスカレーション段階2（4,000 字上限）になっている
+    # 本事象は「巨大ツールコール」クラス: サーバー側フィードバックは汎用の
+    # エスカレーション文ではなく、write_file_chunk による分割指示になる
     first_server_fb = fbs[0]
-    assert "4,000" in first_server_fb
-    # 2回目のサーバー側フィードバックは段階3（2,000 字上限）＋同一箇所の明示
+    assert "write_file_chunk" in first_server_fb
+    assert "3000" in first_server_fb
+    # 2回目のサーバー側フィードバックも分割指示＋同一箇所の明示
     second_server_fb = fbs[-1]
-    assert "2,000" in second_server_fb
+    assert "write_file_chunk" in second_server_fb
     assert "同一箇所" in second_server_fb
     assert "11955" in second_server_fb
 

@@ -34,6 +34,22 @@ IMAGE_MIME_TYPES = {
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 1024
 
+# --- 分割書き込み（チャンク）ツールの上限 -----------------------------------
+# 巨大なツールコールは生成側で JSON が壊れ、ツール実行前に失敗する
+# （2026-12-06 本番事象）。1 チャンクは 3,000 字 / 80 行を上限とし、
+# サーバー側でも強制する。write_file は後方互換のため 6,000 字までは
+# 従来どおり受理するが、それを超える内容は破棄せず明確なエラーで返し、
+# write_file_chunk への分割を指示する（黙って切り捨てたり部分書き込み
+# したりはしない＝安全側）。
+MAX_CHUNK_CHARS = 3000
+MAX_CHUNK_LINES = 80
+WRITE_FILE_MAX_CHARS = 6000
+CHUNK_SPLIT_GUIDANCE = (
+    'ファイルを分割して書いてください: write_file_chunk を mode="start" で開始し、'
+    '1 回につき 3000 字以内 / 80 行以内のチャンクを mode="append" で追記し、'
+    '最後に mode="finish" で確定してください。各チャンクは 1 レスポンスに 1 ツールコールだけ送ってください。'
+)
+
 # --- Web 検索 / 取得ツールの上限値 ---
 # 検索は API キー不要の HTML 版エンドポイントを使う（キー・登録なしで使えるため）。
 # 主軸は Yahoo! JAPAN: 通常の HTTP GET で結果ページがそのまま返り（ボット壁
@@ -110,7 +126,7 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "ファイルを新規作成または全文上書きします。親ディレクトリは自動作成されます。大きなファイル（目安5,000字超）は1回で書かず、先頭部分を通常の write_file で作成し、残りを append=true で数回に分けて追記してください（1回のツールコールが長すぎると JSON が壊れて失敗します）。",
+            "description": "ファイルを新規作成または全文上書きします。親ディレクトリは自動作成されます。小さいファイル専用です。6,000字を超える内容はエラーになります。大きなファイルは write_file_chunk（mode=start/append/finish、1チャンク 3,000字以内/80行以内）で分割して書いてください（1回のツールコールが長すぎると JSON が壊れて失敗します）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -128,6 +144,32 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file_chunk",
+            "description": "大きなファイルを分割して書くためのツールです。mode=start で一時ファイルへ書き始め、mode=append で続きを追記し、mode=finish で（任意の最終チャンクを追記してから）本ファイルへ確定します。1回の content は 3,000 字以内 / 80 行以内に収めてください（超過するとエラーで返され、分割を指示されます）。チャンクを送るターンは 1 レスポンスにこのツール 1 コールだけにしてください。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "書き込むファイルパス（全チャンクで同じパスを指定）",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "このチャンクの内容（3,000字以内/80行以内。finish では空文字列も可）",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["start", "append", "finish"],
+                        "description": "start=新規に書き始め / append=続きを追記 / finish=確定して本ファイルへ移動",
+                    },
+                },
+                "required": ["path", "content", "mode"],
             },
         },
     },
@@ -444,6 +486,13 @@ def _tool_write_file(
         raise ToolError("content が指定されていません")
     new_content = str(args["content"])
     append = bool(args.get("append"))
+    if len(new_content) > WRITE_FILE_MAX_CHARS:
+        # 安全側の選択: 巨大な write_file は受理せず、分割書き込みへ誘導する。
+        # 部分書き込みや切り捨てはファイル破損の元になるため行わない。
+        raise ToolError(
+            f"write_file の content が大きすぎます ({len(new_content)} 字 > 上限 {WRITE_FILE_MAX_CHARS} 字)。"
+            + CHUNK_SPLIT_GUIDANCE
+        )
 
     resolved, display_path = _resolve_path(workspace_dir, raw_path, restrict_workspace)
     existed = resolved.exists()
@@ -470,6 +519,106 @@ def _tool_write_file(
         added_lines=added,
         removed_lines=removed,
         meta={"created": not existed, "append": append},
+    )
+
+
+def _tool_write_file_chunk(
+    args: dict[str, Any], workspace_dir: str, restrict_workspace: bool
+) -> ToolResult:
+    """分割書き込み: <target>.part へチャンクを積み、finish で本ファイルへ移動する。
+
+    start/append の間は対象ファイル本体には触らないため、途中で失敗しても
+    既存ファイルは壊れない。1 チャンクの上限 (MAX_CHUNK_CHARS /
+    MAX_CHUNK_LINES) はここで強制し、超過はクラッシュでなく分割指示の
+    ToolError としてモデルへ返す。
+    """
+    raw_path = str(args.get("path", "")).strip()
+    if not raw_path:
+        raise ToolError("path が指定されていません")
+    if "content" not in args:
+        raise ToolError("content が指定されていません")
+    content = str(args["content"])
+    mode = str(args.get("mode", "")).strip().lower()
+    if mode not in ("start", "append", "finish"):
+        raise ToolError(
+            f"mode は start / append / finish のいずれかを指定してください (got: {mode!r})。"
+            + CHUNK_SPLIT_GUIDANCE
+        )
+    if len(content) > MAX_CHUNK_CHARS or len(content.splitlines()) > MAX_CHUNK_LINES:
+        raise ToolError(
+            f"1 チャンクが大きすぎます ({len(content)} 字 / {len(content.splitlines())} 行 > "
+            f"上限 {MAX_CHUNK_CHARS} 字 / {MAX_CHUNK_LINES} 行)。このチャンクは書き込まれていません。"
+            "内容をさらに小さく分割して送り直してください。"
+        )
+
+    resolved, display_path = _resolve_path(workspace_dir, raw_path, restrict_workspace)
+    part_path = resolved.with_name(resolved.name + ".part")
+
+    if mode == "start":
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path.write_text(content, encoding="utf-8")
+        total = len(content)
+        summary = f"分割書き込み開始: {display_path} (チャンク受付 {total} 字、未確定)"
+        return ToolResult(
+            name="write_file_chunk",
+            ok=True,
+            path=display_path,
+            summary=summary,
+            model_output=f"OK: {summary}。続けて mode=\"append\" で次のチャンクを送り、最後に mode=\"finish\" で確定してください。",
+            meta={"chunk_mode": "start", "chunk_chars": total, "finished": False},
+        )
+
+    if mode == "append":
+        if not part_path.exists():
+            raise ToolError(
+                f"分割書き込みが開始されていません: {display_path}。"
+                'まず mode="start" で最初のチャンクを送ってください。'
+            )
+        with part_path.open("a", encoding="utf-8") as fh:
+            fh.write(content)
+        total = len(part_path.read_text(encoding="utf-8", errors="replace"))
+        summary = f"分割書き込み追記: {display_path} (累計 {total} 字、未確定)"
+        return ToolResult(
+            name="write_file_chunk",
+            ok=True,
+            path=display_path,
+            summary=summary,
+            model_output=f"OK: {summary}。続きがあれば mode=\"append\"、無ければ mode=\"finish\" で確定してください。",
+            meta={"chunk_mode": "append", "chunk_chars": total, "finished": False},
+        )
+
+    # mode == "finish"
+    if part_path.exists():
+        if content:
+            with part_path.open("a", encoding="utf-8") as fh:
+                fh.write(content)
+        final_content = part_path.read_text(encoding="utf-8", errors="replace")
+    elif content:
+        final_content = content
+    else:
+        raise ToolError(
+            f"確定する内容がありません: {display_path}。"
+            'mode="start" から書き始めてください。'
+        )
+    existed = resolved.exists() and resolved.is_file()
+    old_content = resolved.read_text(encoding="utf-8", errors="replace") if existed else ""
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    resolved.write_text(final_content, encoding="utf-8")
+    if part_path.exists():
+        part_path.unlink()
+    diff_text, added, removed = _make_unified_diff(old_content, final_content, display_path)
+    action = "上書き保存" if existed else "新規作成"
+    summary = f"分割書き込み確定 ({action}): {display_path} (+{added}/-{removed}, {len(final_content)} 字)"
+    return ToolResult(
+        name="write_file_chunk",
+        ok=True,
+        path=display_path,
+        summary=summary,
+        model_output=f"OK: {summary}",
+        diff=diff_text,
+        added_lines=added,
+        removed_lines=removed,
+        meta={"chunk_mode": "finish", "chunk_chars": len(final_content), "finished": True, "created": not existed},
     )
 
 
@@ -1360,6 +1509,8 @@ async def execute_tool(
             )
         elif name == "write_file":
             res = await asyncio.to_thread(_tool_write_file, args, workspace_dir, restrict_workspace)
+        elif name == "write_file_chunk":
+            res = await asyncio.to_thread(_tool_write_file_chunk, args, workspace_dir, restrict_workspace)
         elif name == "edit_file":
             res = await asyncio.to_thread(_tool_edit_file, args, workspace_dir, restrict_workspace)
         elif name == "run_shell":
