@@ -68,7 +68,8 @@ def scan_workspace_tree(workspace_dir: str, max_entries: int = 40, max_depth: in
 # ツール実行前に死ぬため (2026-12-06 本番事象)、生成前に上限を宣言する。
 CHUNKED_WRITE_RULE = (
     "【分割書き込みルール（常時適用）】ファイル書き込みのツールコールは、"
-    "1 回の content を 3000 字以内 / 80 行以内に収めること。"
+    "1 回の content を 3000 字以内 / 80 行以内に収めるのが目安。"
+    "多少超えても 12000 字まではハーネスが自動で分割するが、小さいチャンクの方が確実なので小さめに送ること。"
     "それを超えるファイルは write_file_chunk を使い、mode=start で開始し、"
     "mode=append で 1 チャンクずつ追記し、mode=finish で確定すること。"
     "チャンクを送るターンは、1 レスポンスに write_file_chunk を 1 コールだけ送ること。"

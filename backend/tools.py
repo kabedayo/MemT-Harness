@@ -43,12 +43,52 @@ MAX_IMAGE_DIMENSION = 1024
 # したりはしない＝安全側）。
 MAX_CHUNK_CHARS = 3000
 MAX_CHUNK_LINES = 80
+# モデルは字数・行数を正確に数えられず、目安を僅かに超えたチャンクを
+# 送りがちで、その都度エラーで 1 ステップを浪費していた (2026-12-06
+# 本番事象: 3219 字 / 89 行、3069 字 / 73 行で連続拒否)。そのため上限を
+# 僅かに超えたチャンクは拒否せず、ハーネス側で上限サイズに自動分割
+# して書き込む。自動分割を受け付ける絶対上限が MAX_CHUNK_HARD_CHARS で、
+# これを超えるものだけ従来どおり拒否して分割を指示する。
+MAX_CHUNK_HARD_CHARS = 12000
 WRITE_FILE_MAX_CHARS = 6000
 CHUNK_SPLIT_GUIDANCE = (
     'ファイルを分割して書いてください: write_file_chunk を mode="start" で開始し、'
-    '1 回につき 3000 字以内 / 80 行以内のチャンクを mode="append" で追記し、'
-    '最後に mode="finish" で確定してください。各チャンクは 1 レスポンスに 1 ツールコールだけ送ってください。'
+    '1 回につき 3000 字以内 / 80 行以内を目安に mode="append" で追記し、'
+    '最後に mode="finish" で確定してください (12000 字まではハーネスが自動で分割しますが、'
+    '小さいチャンクの方が確実です)。各チャンクは 1 レスポンスに 1 ツールコールだけ送ってください。'
 )
+
+
+def _split_chunk_content(content: str) -> list[str]:
+    """content を 1 片あたり MAX_CHUNK_CHARS 字 / MAX_CHUNK_LINES 行以内に分割する。
+
+    行境界を優先して切り、1 行だけで上限を超える場合は行の途中で切る。
+    どの切り方でも "".join(結果) == content (バイト同一) が成り立つ。
+    """
+    if len(content) <= MAX_CHUNK_CHARS and len(content.splitlines()) <= MAX_CHUNK_LINES:
+        return [content]
+    # まず行単位 (改行保持) に分け、長すぎる行は字数でさらに割って単位列にする
+    units: list[str] = []
+    for line in content.splitlines(True):
+        while len(line) > MAX_CHUNK_CHARS:
+            units.append(line[:MAX_CHUNK_CHARS])
+            line = line[MAX_CHUNK_CHARS:]
+        if line:
+            units.append(line)
+    pieces: list[str] = []
+    cur = ""
+    cur_lines = 0
+    for unit in units:
+        unit_lines = len(unit.splitlines()) or 1
+        if cur and (len(cur) + len(unit) > MAX_CHUNK_CHARS or cur_lines + unit_lines > MAX_CHUNK_LINES):
+            pieces.append(cur)
+            cur = ""
+            cur_lines = 0
+        cur += unit
+        cur_lines += unit_lines
+    if cur or not pieces:
+        pieces.append(cur)
+    return pieces
 
 # --- Web 検索 / 取得ツールの上限値 ---
 # 検索は API キー不要の HTML 版エンドポイントを使う（キー・登録なしで使えるため）。
@@ -151,7 +191,7 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file_chunk",
-            "description": "大きなファイルを分割して書くためのツールです。mode=start で一時ファイルへ書き始め、mode=append で続きを追記し、mode=finish で（任意の最終チャンクを追記してから）本ファイルへ確定します。1回の content は 3,000 字以内 / 80 行以内に収めてください（超過するとエラーで返され、分割を指示されます）。チャンクを送るターンは 1 レスポンスにこのツール 1 コールだけにしてください。",
+            "description": "大きなファイルを分割して書くためのツールです。mode=start で一時ファイルへ書き始め、mode=append で続きを追記し、mode=finish で（任意の最終チャンクを追記してから）本ファイルへ確定します。1回の content は 3,000 字以内 / 80 行以内が目安です（多少超えても 12,000 字まではハーネスが自動で分割して書き込みます。それ以上はエラーになります）。チャンクを送るターンは 1 レスポンスにこのツール 1 コールだけにしてください。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -161,7 +201,7 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
                     },
                     "content": {
                         "type": "string",
-                        "description": "このチャンクの内容（3,000字以内/80行以内。finish では空文字列も可）",
+                        "description": "このチャンクの内容（目安 3,000字以内/80行以内、12,000字まで自動分割。finish では空文字列も可）",
                     },
                     "mode": {
                         "type": "string",
@@ -528,8 +568,9 @@ def _tool_write_file_chunk(
     """分割書き込み: <target>.part へチャンクを積み、finish で本ファイルへ移動する。
 
     start/append の間は対象ファイル本体には触らないため、途中で失敗しても
-    既存ファイルは壊れない。1 チャンクの上限 (MAX_CHUNK_CHARS /
-    MAX_CHUNK_LINES) はここで強制し、超過はクラッシュでなく分割指示の
+    既存ファイルは壊れない。1 チャンクの目安 (MAX_CHUNK_CHARS /
+    MAX_CHUNK_LINES) を超えた場合はハーネス側で自動分割して書き込み、
+    絶対上限 (MAX_CHUNK_HARD_CHARS) を超えた場合だけ分割指示の
     ToolError としてモデルへ返す。
     """
     raw_path = str(args.get("path", "")).strip()
@@ -544,28 +585,34 @@ def _tool_write_file_chunk(
             f"mode は start / append / finish のいずれかを指定してください (got: {mode!r})。"
             + CHUNK_SPLIT_GUIDANCE
         )
-    if len(content) > MAX_CHUNK_CHARS or len(content.splitlines()) > MAX_CHUNK_LINES:
+    if len(content) > MAX_CHUNK_HARD_CHARS:
         raise ToolError(
             f"1 チャンクが大きすぎます ({len(content)} 字 / {len(content.splitlines())} 行 > "
-            f"上限 {MAX_CHUNK_CHARS} 字 / {MAX_CHUNK_LINES} 行)。このチャンクは書き込まれていません。"
-            "内容をさらに小さく分割して送り直してください。"
+            f"上限 {MAX_CHUNK_HARD_CHARS} 字)。このチャンクは書き込まれていません。"
+            + CHUNK_SPLIT_GUIDANCE
         )
+    pieces = _split_chunk_content(content)
+    auto_note = ""
+    if len(pieces) > 1:
+        auto_note = f"(上限超過のためハーネスが自動で {len(pieces)} 片に分割して書き込みました)"
 
     resolved, display_path = _resolve_path(workspace_dir, raw_path, restrict_workspace)
     part_path = resolved.with_name(resolved.name + ".part")
 
     if mode == "start":
         part_path.parent.mkdir(parents=True, exist_ok=True)
-        part_path.write_text(content, encoding="utf-8")
+        with part_path.open("w", encoding="utf-8") as fh:
+            for piece in pieces:
+                fh.write(piece)
         total = len(content)
-        summary = f"分割書き込み開始: {display_path} (チャンク受付 {total} 字、未確定)"
+        summary = f"分割書き込み開始: {display_path} (チャンク受付 {total} 字、未確定){auto_note}"
         return ToolResult(
             name="write_file_chunk",
             ok=True,
             path=display_path,
             summary=summary,
             model_output=f"OK: {summary}。続けて mode=\"append\" で次のチャンクを送り、最後に mode=\"finish\" で確定してください。",
-            meta={"chunk_mode": "start", "chunk_chars": total, "finished": False},
+            meta={"chunk_mode": "start", "chunk_chars": total, "finished": False, "auto_split_pieces": len(pieces) if len(pieces) > 1 else 0},
         )
 
     if mode == "append":
@@ -575,23 +622,25 @@ def _tool_write_file_chunk(
                 'まず mode="start" で最初のチャンクを送ってください。'
             )
         with part_path.open("a", encoding="utf-8") as fh:
-            fh.write(content)
+            for piece in pieces:
+                fh.write(piece)
         total = len(part_path.read_text(encoding="utf-8", errors="replace"))
-        summary = f"分割書き込み追記: {display_path} (累計 {total} 字、未確定)"
+        summary = f"分割書き込み追記: {display_path} (累計 {total} 字、未確定){auto_note}"
         return ToolResult(
             name="write_file_chunk",
             ok=True,
             path=display_path,
             summary=summary,
             model_output=f"OK: {summary}。続きがあれば mode=\"append\"、無ければ mode=\"finish\" で確定してください。",
-            meta={"chunk_mode": "append", "chunk_chars": total, "finished": False},
+            meta={"chunk_mode": "append", "chunk_chars": total, "finished": False, "auto_split_pieces": len(pieces) if len(pieces) > 1 else 0},
         )
 
     # mode == "finish"
     if part_path.exists():
         if content:
             with part_path.open("a", encoding="utf-8") as fh:
-                fh.write(content)
+                for piece in pieces:
+                    fh.write(piece)
         final_content = part_path.read_text(encoding="utf-8", errors="replace")
     elif content:
         final_content = content
@@ -608,7 +657,7 @@ def _tool_write_file_chunk(
         part_path.unlink()
     diff_text, added, removed = _make_unified_diff(old_content, final_content, display_path)
     action = "上書き保存" if existed else "新規作成"
-    summary = f"分割書き込み確定 ({action}): {display_path} (+{added}/-{removed}, {len(final_content)} 字)"
+    summary = f"分割書き込み確定 ({action}): {display_path} (+{added}/-{removed}, {len(final_content)} 字){auto_note}"
     return ToolResult(
         name="write_file_chunk",
         ok=True,
@@ -618,7 +667,7 @@ def _tool_write_file_chunk(
         diff=diff_text,
         added_lines=added,
         removed_lines=removed,
-        meta={"chunk_mode": "finish", "chunk_chars": len(final_content), "finished": True, "created": not existed},
+        meta={"chunk_mode": "finish", "chunk_chars": len(final_content), "finished": True, "created": not existed, "auto_split_pieces": len(pieces) if len(pieces) > 1 else 0},
     )
 
 
