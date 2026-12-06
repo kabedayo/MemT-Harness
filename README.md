@@ -31,7 +31,7 @@ MemT-Harness is the runtime that turns a MemT model into a practical working par
 ## Recent fixes (2026-12-06)
 
 - **Automatic chunked file writing**: Added the new `write_file_chunk` tool. Oversize chunks are no longer rejected — the harness auto-splits them server-side up to 12,000 chars. Recovery from oversized tool-call JSON breakage now also forces a split instead of resending the same content.
-- **Step limits raised**: The main step limit `max_steps` was raised 15 → **100**, and the verification step limit `verify_max_steps` 30 → **200**, so multi-file coding tasks are far less likely to be cut off mid-work.
+- **Step limits raised**: The main step limit `max_steps` was raised 15 → **100**, and the verification step limit `verify_max_steps` 30 → **200**, so multi-file coding tasks are far less likely to be cut off mid-work. The `max_steps` default was later raised further to **300** with its validation cap raised to **1000** (the old cap of 100 was an arbitrary validation bound, not a technical limit), so long tasks such as a Step 98 turn no longer run into the ceiling.
 - **Chat scroll fix**: Auto-scroll now only engages when you are near the bottom, and a "↓ Latest" back-to-bottom button was added. The view no longer rolls back while you are reading earlier steps.
 - **Automatic plan sync**: The execution plan is now kept in sync automatically by the harness (a stale-plan nudge plus one forced sync before a turn ends), instead of relying on the model to call `update_plan`.
 

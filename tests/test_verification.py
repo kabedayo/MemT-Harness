@@ -1169,6 +1169,23 @@ def test_verify_max_steps_default_is_two_hundred() -> None:
     assert HarnessConfig().verify_max_steps == 200
 
 
+def test_max_steps_default_is_three_hundred() -> None:
+    assert HarnessConfig().max_steps == 300
+
+
+def test_config_update_max_steps_cap_is_one_thousand() -> None:
+    from pydantic import ValidationError
+
+    from backend.config import ConfigUpdate
+
+    assert ConfigUpdate(max_steps=1000).max_steps == 1000
+    assert HarnessConfig(max_steps=1000).max_steps == 1000
+    with pytest.raises(ValidationError):
+        ConfigUpdate(max_steps=1001)
+    with pytest.raises(ValidationError):
+        HarnessConfig(max_steps=1001)
+
+
 def test_config_update_persists_verify_max_steps(tmp_path: Path) -> None:
     from backend.config import ConfigManager, ConfigUpdate
 

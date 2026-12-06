@@ -479,10 +479,10 @@ export function SettingsModal({
                 <input
                   type="number"
                   min={1}
-                  max={100}
+                  max={1000}
                   className="text-input mono"
                   value={draft.max_steps}
-                  onChange={(e) => setDraft((c) => ({ ...c, max_steps: Number(e.target.value) || 100 }))}
+                  onChange={(e) => setDraft((c) => ({ ...c, max_steps: Number(e.target.value) || 300 }))}
                 />
               </div>
 

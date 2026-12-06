@@ -180,7 +180,7 @@ class HarnessConfig(BaseModel):
     # あればそちらが優先される（agent.resolve_sampling 参照）。
     temperature_chat: float = Field(default=0.8, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=64, le=131072)
-    max_steps: int = Field(default=100, ge=1, le=100)
+    max_steps: int = Field(default=300, ge=1, le=1000)
     # 検収ループの最大周回数（成果物があるターンで、報告前に依頼と成果物を照合する回数）。0 = 無制限
     verify_max_rounds: int = Field(default=2, ge=0, le=99)
     # 検収フェーズ専用のステップ予算（本体の max_steps とは別枠で数える）。0 = 無制限
@@ -222,7 +222,7 @@ class ConfigUpdate(BaseModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     temperature_chat: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=64, le=131072)
-    max_steps: int | None = Field(default=None, ge=1, le=100)
+    max_steps: int | None = Field(default=None, ge=1, le=1000)
     verify_max_rounds: int | None = Field(default=None, ge=0, le=99)
     verify_max_steps: int | None = Field(default=None, ge=0, le=999)
     handover_enabled: bool | None = None
