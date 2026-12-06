@@ -524,6 +524,25 @@ textarea {
   padding: 20px 24px 28px;
 }
 
+.scroll-to-bottom-btn {
+  position: absolute;
+  right: 28px;
+  bottom: 92px;
+  z-index: 20;
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--accent);
+  font-size: 12.5px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+}
+
+.scroll-to-bottom-btn:hover {
+  background: var(--accent-soft);
+}
+
 .chat-container {
   max-width: 880px;
   margin: 0 auto;
@@ -1064,6 +1083,7 @@ textarea {
 }
 
 .chat-column {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;

@@ -116,6 +116,24 @@ export function App() {
 
   const abortCtrlRef = useRef<AbortController | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  // ユーザーが最下部付近にいる時だけ自動スクロールする。下方向へ読み戻して
+  // いる間はストリーミング更新で勝手に引き戻さない。
+  const nearBottomRef = useRef(true);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const scrollChatToBottom = useCallback(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: "auto" });
+  }, []);
+
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = distance <= 120;
+    nearBottomRef.current = near;
+    setShowScrollToBottom(!near);
+  }, []);
   const turnsRef = useRef<ChatTurn[]>([]);
   const planStepsRef = useRef<PlanStep[]>([]);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
@@ -207,9 +225,17 @@ export function App() {
     })();
   }, [refreshStatus, refreshSessions]);
 
+  // セッション切り替え時は最下部から始める（この effect は下の
+  // turns effect より先に宣言し、同コミットではこちらが先に走る）。
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [turns]);
+    nearBottomRef.current = true;
+    setShowScrollToBottom(false);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!nearBottomRef.current) return;
+    scrollChatToBottom();
+  }, [turns, scrollChatToBottom]);
 
   const handleUpdateConfig = async (patch: ConfigPatch) => {
     try {
@@ -519,6 +545,10 @@ export function App() {
     const nextTurns = [...turnsRef.current, userTurn, assistantTurn];
     turnsRef.current = nextTurns;
     setTurns(nextTurns);
+    // 自分で送信した時は最下部へ移動し、以後は自動スクロールを再開する。
+    nearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    requestAnimationFrame(() => scrollChatToBottom());
     setBusy(true);
     setProgress({ active: true, phase: "thinking", step: 1, detail: "llama-server に送信中..." });
 
@@ -814,7 +844,7 @@ export function App() {
 
         <div className="workspace-split">
           <div className="chat-column">
-            <div className="chat-scroll">
+            <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}>
               <div className="chat-container">
                 {turns.length === 0 ? (
                   <div className="empty-state">
@@ -847,6 +877,20 @@ export function App() {
                 <div ref={scrollEndRef} />
               </div>
             </div>
+
+            {showScrollToBottom && (
+              <button
+                type="button"
+                className="scroll-to-bottom-btn"
+                onClick={() => {
+                  nearBottomRef.current = true;
+                  setShowScrollToBottom(false);
+                  scrollChatToBottom();
+                }}
+              >
+                ↓ 最新へ
+              </button>
+            )}
 
             <Composer
               busy={busy}
