@@ -1,44 +1,55 @@
 # MemT-Harness
 
-**MemT 対応 llama-server のための、ローカル WebUI 型エージェントハーネス。**
-MemT モデルを「あなたのことを覚えた状態で、コーディングや作業ができる」実用品にするための実行基盤です。
+English | [日本語](README.ja.md)
+
+**A local WebUI agent harness for MemT-enabled llama-server.**
+MemT-Harness is the runtime that turns a MemT model into a practical working partner — one that remembers you while it codes and works for you.
 
 ![MemT-Harness WebUI](docs/screenshot.png)
 
-> 動作デモ（再起動を跨いだ想起・台帳の残件回答）は Hugging Face のモデルページに GIF と動画があります:
+> A demo (recall across restarts, answering outstanding items from the ledger) is available as a GIF and video on the Hugging Face model page:
 > https://huggingface.co/kabe0515/memt-Qwen4-35b-a3b
 
-## 特徴
+## Features
 
-- **希釈防止 MemT Commit**: ターン終了時に「ユーザー指示」と「作業結果の短い要約」だけを `memt_commit` で記憶に書き込みます。長いコードブロックや生のツール出力（ファイル全文・シェルログ・差分全文）は記憶に混ぜません。各ターンで「何を commit したか」をインスペクタで確認できます。
-- **純粋な MemT 想起設計**: 1ターン内のツールループ中のみ会話を積み上げ、次のユーザーターンでは過去ログを再送せず、MemT の記憶状態から引き出します。
-- **話題ゲート付き想起**: 記憶の読み出し（`memt_read`）をターンごとに制御し、関係ない話題では記憶を効かせず、関係する話題が出た時だけ思い出させます。想起トリガー（「覚えてる？」「前回」等）と個人的な質問は常時 ON、話題が続く間は ON を維持し、判定結果と理由はターンの表示に小さく出ます。設定でゲート自体の ON/OFF も可能です（対応バイナリは HF の配布 zip）。
-- **ツール 6 種**: `read_file` / `write_file` / `edit_file` / `run_shell` / `view_image` / `update_plan`（並列実行・パス単位ロック付き）
-- **画像入力**: チャット欄へ `Ctrl+V` でスクリーンショットを直接貼り付け（ドラッグ＆ドロップ対応、mmproj 経由でモデルへ）
-- **view_image**: エージェントが自分で生成した画像（レンダリング結果など）を実際に見てから報告します。「作ったつもり」報告を防ぎます
-- **Layer ③ 台帳パネル**: サーバー内蔵の台帳（`/memt/ledger`）と双方向連動。タスクリストを会話で伝えると自動で仕分けされ、「残件は？」に台帳から正確に答えます（集合の差分計算は MemT 本体ではなく台帳の仕事、という設計です）
-- **記憶スロット管理**: 記憶（状態ファイル＋台帳）を名前付きスロットとして複数保持。モデル別グループ表示・名前変更（フォルダ名連動）・複製・ゴミ箱（復旧可）・記憶⇔チャットの双方向表示。起動時は最後に使った記憶を開きます
-- **セッション要約の自動引き継ぎ**: 新しいチャットを開くと、前セッションの要約（目的／完了／決定事項／残作業／重要パス・数値）が自動生成されて冒頭に差し込まれます。要約生成自体は記憶に commit されません
-- **検収ループ**: 成果物（ファイル作成・変更、シェルによる生成物）が生まれたターンでは、最終報告の前に元の依頼と成果物を突き合わせて検証します。画像は `view_image`、コードは実行・構文チェック、文章やファイルは読み直して要件と照合し、不一致があれば直してから再検収します。周回上限は設定で変更可能（1/2/3/5/無制限、既定 2）。直しきれなかった点は「未達」として正直に報告します
-- **自動回復**: 大きなファイルは最初から分割書き込みするよう誘導し、ツールコールの JSON が生成途中で壊れてもフィードバックを返して自動リトライ（連続3回まで）。失敗したターンは commit しません
-- **設定 UI**: 接続中サーバーの実コンテキスト長（`n_ctx`）を自動取得・表示。コンテキスト長・KV キャッシュ量子化・最大出力トークン・Temperature 等に加え、llama-server の起動設定（モデルパス・MemT パス・mmproj・状態ファイル等）を GUI から編集・起動できます
-- **OpenAI 互換プロキシ**: 外部クライアントからも auto-commit 付きで利用可能
+- **Dilution-proof MemT Commit**: At the end of each turn, only your instruction and a short summary of the result are written to memory via `memt_commit`. Long code blocks and raw tool output (full file contents, shell logs, full diffs) never pollute the memory state. You can inspect exactly what was committed on every turn.
+- **Pure MemT recall design**: The conversation is only accumulated within a single turn's tool loop. On the next user turn, past logs are not re-sent — the model recalls from its MemT memory state instead.
+- **Topic-gated recall**: Memory reads (`memt_read`) are controlled per turn, so memory stays inactive on unrelated topics and only kicks in when a related topic comes up. Recall triggers (e.g. "do you remember?", "last time") and personal questions are always ON, ON is maintained while a topic continues, and the decision and its reason are shown small in the turn display. The gate itself can be turned ON/OFF in the settings (the supporting binary is in the HF distribution zip).
+- **7 tools**: `read_file` / `write_file` / `write_file_chunk` / `edit_file` / `run_shell` / `view_image` / `update_plan` (parallel execution, with per-path locks)
+- **Image input**: Paste screenshots directly into the chat box with `Ctrl+V` (drag & drop supported; images go to the model via mmproj)
+- **view_image**: The agent actually looks at images it generated (rendering results, etc.) before reporting. This prevents "I thought I made it" reports.
+- **Layer-3 ledger panel**: Two-way integration with the server's built-in ledger (`/memt/ledger`). Tell it a task list in conversation and it is sorted automatically; ask "what's left?" and it answers exactly from the ledger (set-difference calculation is the ledger's job, not the MemT model's — that is the design).
+- **Memory slot management**: Keep multiple memories (state file + ledger) as named slots. Per-model grouping, renaming (linked to folder names), duplication, trash (restorable), and bidirectional memory⇔chat views. On startup, the last-used memory is opened.
+- **Automatic session handover summaries**: When you open a new chat, a summary of the previous session (goal / completed / decisions / remaining work / important paths and numbers) is generated automatically and inserted at the top. The summary generation itself is not committed to memory.
+- **Verification loop**: On turns that produce artifacts (files created/changed, shell-generated outputs), the result is checked against the original request before the final report. Images are checked with `view_image`, code by running / syntax-checking it, text and files by re-reading them; mismatches are fixed and re-verified. The round limit is configurable (1/2/3/5/unlimited, default 2). Anything that could not be fixed is honestly reported as "not achieved".
+- **Automatic plan sync**: The execution plan (`update_plan`) is kept in sync by the harness, not left to the model's initiative. The harness nudges when the plan goes stale and forces one sync before a turn ends.
+- **Chat scrolling**: Auto-scroll only engages when you are already near the bottom. While you are scrolled up reading earlier steps, the view is never rolled back (a "↓ Latest" button is provided).
+- **Self-recovery**: Large files are written in chunks with `write_file_chunk` by default, and oversize chunks are auto-split by the harness. If tool-call JSON breaks mid-generation, feedback is returned and generation is retried automatically (up to 3 times normally; for breakage caused by an oversized tool call, a split is forced instead of a resend, up to 5 times). Failed turns are never committed.
+- **Settings UI**: The connected server's real context length (`n_ctx`) is fetched and shown automatically. In addition to context length, KV cache quantization, max output tokens, temperature, etc., you can edit and launch the llama-server configuration (model path, MemT path, mmproj, state file, …) from the GUI.
+- **OpenAI-compatible proxy**: External clients can also use it with auto-commit.
 
-## 必要なもの
+## Recent fixes (2026-12-06)
 
-| もの | 入手先 |
+- **Automatic chunked file writing**: Added the new `write_file_chunk` tool. Oversize chunks are no longer rejected — the harness auto-splits them server-side up to 12,000 chars. Recovery from oversized tool-call JSON breakage now also forces a split instead of resending the same content.
+- **Step limits raised**: The main step limit `max_steps` was raised 15 → **100**, and the verification step limit `verify_max_steps` 30 → **200**, so multi-file coding tasks are far less likely to be cut off mid-work.
+- **Chat scroll fix**: Auto-scroll now only engages when you are near the bottom, and a "↓ Latest" back-to-bottom button was added. The view no longer rolls back while you are reading earlier steps.
+- **Automatic plan sync**: The execution plan is now kept in sync automatically by the harness (a stale-plan nudge plus one forced sync before a turn ends), instead of relying on the model to call `update_plan`.
+
+## Requirements
+
+| Item | Where to get it |
 |---|---|
-| MemT 対応 llama-server バイナリ | [HF: kabe0515/memt-Qwen4-35b-a3b](https://huggingface.co/kabe0515/memt-Qwen4-35b-a3b) の配布 zip（Linux x86_64 + NVIDIA GPU 用、CUDA 12 ランタイム同梱、sm_70〜sm_120） |
-| MemT モデル一式（ベース GGUF・MemT サイドカー・mmproj） | 同 HF リポジトリ |
-| Python 3.11+ | OS のパッケージ等 |
-| [uv](https://docs.astral.sh/uv/)（推奨） | 無い場合は自動で python venv + pip にフォールバックします |
-| Node.js | **通常は不要**（フロントはビルド済みを同梱）。フロントを再ビルドする場合のみ |
+| MemT-enabled llama-server binary | The distribution zip at [HF: kabe0515/memt-Qwen4-35b-a3b](https://huggingface.co/kabe0515/memt-Qwen4-35b-a3b) (Linux x86_64 + NVIDIA GPU, CUDA 12 runtime bundled, sm_70–sm_120) |
+| MemT model set (base GGUF, MemT sidecar, mmproj) | The same HF repository |
+| Python 3.11+ | Your OS packages, etc. |
+| [uv](https://docs.astral.sh/uv/) (recommended) | If unavailable, it automatically falls back to a python venv + pip |
+| Node.js | **Not normally required** (the frontend ships prebuilt). Only needed to rebuild the frontend |
 
-個人の設定・記憶データは `~/.memt-harness/`（config.json・状態ファイル・記憶スロット）に分離されており、このリポジトリには含まれません。
+Personal settings and memory data live under `~/.memt-harness/` (config.json, state files, memory slots), kept separate from this repository.
 
-## クイックスタート
+## Quickstart
 
-配布は GitHub のほか、Hugging Face のモデルリポジトリ [kabe0515/memt-Qwen4-35b-a3b](https://huggingface.co/kabe0515/memt-Qwen4-35b-a3b) にある `MemT-Harness.zip` からも取得できます（zip を展開して `./start.sh`）。
+Besides GitHub, the distribution is also available as `MemT-Harness.zip` in the Hugging Face model repository [kabe0515/memt-Qwen4-35b-a3b](https://huggingface.co/kabe0515/memt-Qwen4-35b-a3b) (extract the zip and run `./start.sh`).
 
 ```bash
 git clone https://github.com/kabedayo/MemT-Harness.git
@@ -46,44 +57,32 @@ cd MemT-Harness
 ./start.sh
 ```
 
-ブラウザで `http://127.0.0.1:8787` を開きます（依存導入は初回のみ自動で行われます）。
+Open `http://127.0.0.1:8787` in your browser (dependencies are installed automatically on first run only).
 
-llama-server の起動は2通り:
+There are two ways to start llama-server:
 
-- **方法 A（GUI から起動）**: サイドバーの「モデル・コンテキスト設定」→「サーバー＆コンテキスト起動設定」で、HF から取得したバイナリ・モデル・MemT サイドカーのパスとコンテキスト長を入力し、「保存して起動」。
-- **方法 B（CLI から起動）**: `.env.example` を `.env` にコピーしてパス等を設定し、`./start-llama-server.sh`。
+- **Method A (from the GUI)**: In the sidebar, open "Model & context settings" → "Server & context launch settings", enter the paths of the binary, model, and MemT sidecar you obtained from HF plus the context length, and click "Save and start".
+- **Method B (from the CLI)**: Copy `.env.example` to `.env`, set the paths etc., and run `./start-llama-server.sh`.
 
-画像入力を使う場合は mmproj のパス（`--mmproj`）も設定してください。
+To use image input, also set the mmproj path (`--mmproj`).
 
-### 既定のモデルプロファイル
+### Default model profiles
 
-- **Qwen4-35B-A3B MemT**（ポート 18085）
-- **Qwen3.5-9B MemT**（ポート 18087）
+- **Qwen4-35B-A3B MemT** (port 18085)
+- **Qwen3.5-9B MemT** (port 18087)
 
-モデルパス等は空欄で同梱されています。設定モーダルで自分の環境のパスを入れてください。プロファイルは追加・編集・削除が可能です。
+Model paths etc. ship blank. Enter your own environment's paths in the settings modal. Profiles can be added, edited, and deleted.
 
-## 開発・テスト
+## Development & tests
 
 ```bash
-# バックエンドテスト（33件）
+# Backend tests (215)
 uv run pytest
 
-# フロントエンド再ビルド
+# Rebuild the frontend
 cd frontend && npm ci && npm run build
 ```
 
-## English summary
+## License
 
-**MemT-Harness** is a local WebUI agent harness for MemT-enabled llama-server. It turns a MemT model into a practical working partner that remembers you while it codes and works:
-
-- **Dilution-proof memory commits** — only your instruction and a short result summary are committed per turn; raw logs and code never pollute the memory state.
-- **Recall from memory state, not from replayed logs** — past turns are not re-sent; the model recalls from its MemT state.
-- Tools: file read/write/edit, shell, `view_image` (the agent actually looks at images it generated before reporting), and planning.
-- Image input via clipboard paste (mmproj), a Layer-3 ledger panel for exact task/list management, named **memory slots** (per-model, renameable, trash/restore, bidirectional session links), automatic **session handover summaries**, and **self-recovery** from malformed tool-call JSON (chunked writes + bounded retries; failed turns are never committed).
-- You also need the MemT-enabled llama-server binary and a MemT model: <https://huggingface.co/kabe0515/memt-Qwen4-35b-a3b>
-
-Quickstart: `./start.sh`, then open `http://127.0.0.1:8787`.
-
-## ライセンス / License
-
-Apache License 2.0（`LICENSE` ファイル参照）。モデル本体（Qwen4-35B-A3B MemT）も Apache-2.0 です。
+Apache License 2.0 (see the `LICENSE` file). The model itself (Qwen4-35B-A3B MemT) is also Apache-2.0.

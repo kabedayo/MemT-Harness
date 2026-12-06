@@ -606,6 +606,117 @@ def _parse_error_tool_result(
     )
 
 
+
+# --- プラン自動同期 -------------------------------------------------------------
+# 2026-12-06 の本番事象: 実行プラン (update_plan) はモデルが自発的に
+# update_plan を呼ばない限り更新されず、Qwen4 は初回の作成以降ほぼ呼ばない
+# ため、UI のプランが 0/4・最初の項目が in_progress のまま固まった
+# （実際は build.py 作成・Blender 実行・render 確認まで進んでいた）。
+# モデルの自発性に依存せず、ハーネス側で同期を強制する仕組みが本ブロック。
+# 方針は既存の回復／検収のフィードバック注入と同じ形:
+# (1) 陳腐化ナッジ: プランが未完了のまま update_plan 成功から
+#     PLAN_SYNC_STALE_STEPS ステップ分のツール実行が過ぎたら、次の
+#     ステップ境界で短いフィードバックを 1 回だけ差し込む（ターン内
+#     最大 PLAN_SYNC_MAX_NUDGES 回。update_plan 成功でカウンタはリセット）。
+# (2) 終了前の強制同期: 未完了項目が残るプランがあるのにモデルが最終
+#     回答でターンを終えようとしたら、最初の 1 回だけ差し戻し、
+#     update_plan で現実に合わせる追加ステップを必須にする。2 回目は
+#     無条件に受け入れる（ターンをループに閉じ込めない）。
+# 検収フェーズでは同期しない: 検収は成果物照合専用の枠であり、プラン
+# 更新を差し込むと検収指示と競合するため（本ブロックの対象は本体
+# フェーズのみ。カウンタの加算も本体フェーズのツール実行だけを数える）。
+
+PLAN_SYNC_STALE_STEPS = 5
+PLAN_SYNC_MAX_NUDGES = 3
+_PLAN_TERMINAL_STATUSES = ("done", "failed")
+
+
+class PlanSyncTracker:
+    """ターン内のプラン状態と「最後の update_plan 成功からの距離」を追う。
+
+    agent ループから使う小さな状態機械。テスト容易性のためループ本体から
+    切り出してある。
+    """
+
+    def __init__(self) -> None:
+        self.steps: list[dict[str, str]] | None = None
+        self.steps_since_update = 0
+        self.nudges_used = 0
+        self.forced_sync_used = False
+
+    def record_plan(self, steps: list[dict[str, str]]) -> None:
+        """update_plan 成功時に呼ぶ。プランを差し替え、カウンタをリセットする。"""
+        self.steps = [dict(s) for s in steps]
+        self.steps_since_update = 0
+
+    def record_tool_execution(self) -> None:
+        """update_plan 以外のツール実行 1 件分を数える。"""
+        self.steps_since_update += 1
+
+    @property
+    def has_plan(self) -> bool:
+        return bool(self.steps)
+
+    def open_items(self) -> list[dict[str, str]]:
+        if not self.steps:
+            return []
+        return [s for s in self.steps if s.get("status") not in _PLAN_TERMINAL_STATUSES]
+
+    @property
+    def has_open_plan(self) -> bool:
+        return self.has_plan and bool(self.open_items())
+
+    def should_nudge(self) -> bool:
+        return (
+            self.has_open_plan
+            and self.steps_since_update >= PLAN_SYNC_STALE_STEPS
+            and self.nudges_used < PLAN_SYNC_MAX_NUDGES
+        )
+
+    def note_nudge(self) -> None:
+        self.nudges_used += 1
+        self.steps_since_update = 0
+
+    def needs_forced_sync(self) -> bool:
+        return self.has_open_plan and not self.forced_sync_used
+
+    def mark_forced_sync_used(self) -> None:
+        self.forced_sync_used = True
+
+
+def _plan_open_items_text(tracker: PlanSyncTracker) -> str:
+    items = tracker.open_items()
+    if not items:
+        return ""
+    return " / ".join(
+        f"{s.get('title', '?')}（{s.get('status', 'pending')}）" for s in items
+    )
+
+
+def _build_plan_nudge_feedback(tracker: PlanSyncTracker) -> str:
+    """陳腐化ナッジ: 次の行動の前に update_plan で現実へ合わせるよう促す。"""
+    return (
+        "【システム通知: プラン同期】実行プランが古いままです。"
+        f"未完了の項目: {_plan_open_items_text(tracker)}。"
+        "すでに終わった作業がプランへ反映されていません。"
+        "次の作業に進む前に、まず update_plan を呼んで各項目の status を"
+        "実際の進捗（完了=done / 失敗=failed / 進行中=in_progress）に"
+        "合わせてから続けてください。"
+    )
+
+
+def _build_plan_forced_sync_feedback(tracker: PlanSyncTracker) -> str:
+    """終了前の強制同期: 最終報告の前にプランを現実へ合わせることを必須にする。"""
+    return (
+        "【システム通知: プラン同期（必須）】まだ未完了のプラン項目が残っています: "
+        f"{_plan_open_items_text(tracker)}。"
+        "最終報告の前に、update_plan を呼んで各項目を実際の結果に合わせて"
+        "ください（終わったもの=done、できなかったもの=failed）。"
+        "本当に終わっていない項目だけ in_progress / pending のまま残して構いません。"
+        "プランを同期したら、改めて最終報告をしてください。"
+    )
+
+
 # --- 検収ループ ---------------------------------------------------------------
 # 成果物が生まれたターンでは、最終報告の前に「元の依頼と成果物の突き合わせ」を
 # 強制する。モデルは検収指示を受け、成果物を種類別に検証する
@@ -1284,6 +1395,8 @@ class AgentRunner:
         # 周回が進むごとにリセットし、「その周回で実物を見た」ことの証跡にする。
         verify_viewed_images: set[str] = set()
         cap_hit = False  # 本体ターンがステップ上限で終了し、検収へ移行したか
+        # プラン自動同期の状態（本体フェーズのみ。検収では同期しない）
+        plan_tracker = PlanSyncTracker()
 
         step = 0
         main_steps_used = 0
@@ -1362,6 +1475,28 @@ class AgentRunner:
                     )
                     verify_status = "incomplete"
                     break
+
+                # --- プラン陳腐化ナッジ ---------------------------------
+                # 本体フェーズのみ: 未完了プランのまま update_plan 成功から
+                # 一定ステップ過ぎていたら、次の生成の前に同期を促す
+                # フィードバックを 1 回差し込む（検収フェーズでは差し込まない）。
+                if not verify_triggered and plan_tracker.should_nudge():
+                    plan_tracker.note_nudge()
+                    messages.append(
+                        {"role": "user", "content": _build_plan_nudge_feedback(plan_tracker)}
+                    )
+                    yield {
+                        "type": "plan_sync",
+                        "reason": "stale",
+                        "step": step,
+                        "nudges_used": plan_tracker.nudges_used,
+                    }
+                    yield {
+                        "type": "phase",
+                        "phase": "plan_sync",
+                        "step": step,
+                        "detail": "実行プランが古いため、モデルにプラン同期を促しました",
+                    }
 
                 step += 1
                 steps_run = step
@@ -1662,6 +1797,31 @@ class AgentRunner:
 
                 if not step_tool_calls:
                     reply_text = step_content.strip()
+                    if not verify_triggered and plan_tracker.needs_forced_sync():
+                        # 未完了プランを残したままの終了は最初の 1 回だけ
+                        # 差し戻し、update_plan での同期を必須にする。
+                        # 2 回目（同期後または同期しなかった場合）は無条件に
+                        # 受け入れ、ターンをループに閉じ込めない。
+                        plan_tracker.mark_forced_sync_used()
+                        messages.append({"role": "assistant", "content": reply_text})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": _build_plan_forced_sync_feedback(plan_tracker),
+                            }
+                        )
+                        yield {
+                            "type": "plan_sync",
+                            "reason": "forced_before_finish",
+                            "step": step,
+                        }
+                        yield {
+                            "type": "phase",
+                            "phase": "plan_sync",
+                            "step": step,
+                            "detail": "未完了のプラン項目があるため、最終報告の前にプラン同期を必須にしました",
+                        }
+                        continue
                     if not verify_triggered:
                         # 初回の最終応答（ドラフト）。成果物が生まれたターンなら、
                         # 報告を確定する前に検収ステップへ進む。成果物が無い
@@ -1867,6 +2027,13 @@ class AgentRunner:
                         pending_boost = max(pending_boost, 1)
 
                 batch_images: list[tuple[str, str]] = []
+                # このバッチに update_plan 成功が含まれる場合は、そのステップの
+                # 他ツール実行は陳腐化カウンタへ数えない（同じステップで同期
+                # されたため）。検収フェーズの実行も数えない（同期対象外）。
+                batch_has_plan_update = any(
+                    tr.name == "update_plan" and tr.ok and isinstance(tr.meta.get("steps"), list)
+                    for _cid, _tn, tr in batch_results
+                )
                 for call_id, tool_name, tr in batch_results:
                     tool_results.append(tr)
                     if verify_triggered and tr.ok and tr.name in ARTIFACT_MUTATION_TOOLS:
@@ -1880,7 +2047,10 @@ class AgentRunner:
                             _canonical_workspace_path(tr.path, self.config.workspace_dir)
                         )
                     if tr.name == "update_plan" and tr.ok and isinstance(tr.meta.get("steps"), list):
+                        plan_tracker.record_plan(tr.meta["steps"])
                         yield {"type": "plan_update", "steps": tr.meta["steps"]}
+                    elif not verify_triggered and not batch_has_plan_update:
+                        plan_tracker.record_tool_execution()
                     yield {
                         "type": "tool_result",
                         "step": step,
