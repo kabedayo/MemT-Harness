@@ -1165,8 +1165,8 @@ async def test_verification_missing_inventory_is_blocked(tmp_path: Path) -> None
 # --- 検収ステップ予算の設定化（verify_max_steps） -------------------------------
 
 
-def test_verify_max_steps_default_is_thirty() -> None:
-    assert HarnessConfig().verify_max_steps == 30
+def test_verify_max_steps_default_is_two_hundred() -> None:
+    assert HarnessConfig().verify_max_steps == 200
 
 
 def test_config_update_persists_verify_max_steps(tmp_path: Path) -> None:
@@ -1174,7 +1174,7 @@ def test_config_update_persists_verify_max_steps(tmp_path: Path) -> None:
 
     path = tmp_path / "config.json"
     mgr = ConfigManager(path)
-    assert mgr.config.verify_max_steps == 30
+    assert mgr.config.verify_max_steps == 200
     mgr.update(ConfigUpdate(verify_max_steps=7))
     assert mgr.config.verify_max_steps == 7
     # ファイルへ保存され、読み直しても保持される（= 次のターンから効く）

@@ -204,7 +204,7 @@ export function SettingsModal({
           max_tokens: Number(draft.max_tokens),
           max_steps: Number(draft.max_steps),
           verify_max_rounds: Number(draft.verify_max_rounds ?? 2),
-          verify_max_steps: Number(draft.verify_max_steps ?? 30),
+          verify_max_steps: Number(draft.verify_max_steps ?? 200),
           handover_enabled: draft.handover_enabled ?? false,
           memt_read_gate: draft.memt_read_gate ?? true,
           parallel_tool_calls: draft.parallel_tool_calls,
@@ -482,7 +482,7 @@ export function SettingsModal({
                   max={100}
                   className="text-input mono"
                   value={draft.max_steps}
-                  onChange={(e) => setDraft((c) => ({ ...c, max_steps: Number(e.target.value) || 15 }))}
+                  onChange={(e) => setDraft((c) => ({ ...c, max_steps: Number(e.target.value) || 100 }))}
                 />
               </div>
 
@@ -515,11 +515,11 @@ export function SettingsModal({
                   min={0}
                   max={999}
                   className="text-input mono"
-                  value={draft.verify_max_steps ?? 30}
+                  value={draft.verify_max_steps ?? 200}
                   onChange={(e) =>
                     setDraft((c) => ({
                       ...c,
-                      verify_max_steps: e.target.value === "" ? 30 : Number(e.target.value),
+                      verify_max_steps: e.target.value === "" ? 200 : Number(e.target.value),
                     }))
                   }
                 />

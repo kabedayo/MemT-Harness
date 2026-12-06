@@ -180,11 +180,11 @@ class HarnessConfig(BaseModel):
     # あればそちらが優先される（agent.resolve_sampling 参照）。
     temperature_chat: float = Field(default=0.8, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=64, le=131072)
-    max_steps: int = Field(default=15, ge=1, le=100)
+    max_steps: int = Field(default=100, ge=1, le=100)
     # 検収ループの最大周回数（成果物があるターンで、報告前に依頼と成果物を照合する回数）。0 = 無制限
     verify_max_rounds: int = Field(default=2, ge=0, le=99)
     # 検収フェーズ専用のステップ予算（本体の max_steps とは別枠で数える）。0 = 無制限
-    verify_max_steps: int = Field(default=30, ge=0, le=999)
+    verify_max_steps: int = Field(default=200, ge=0, le=999)
     # セッション引き継ぎ: 新規セッション開始時に前セッションの要約を生成・差し込むか（既定 OFF）
     handover_enabled: bool = False
     # 話題ゲート付き想起: 関係する話題のターンだけ MemT 読み出しを効かせる（既定 ON）。切ると常時読み出し（従来どおり）
