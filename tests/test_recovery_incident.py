@@ -253,8 +253,10 @@ async def test_recovery_raises_temperature_and_escalates(
     completes = [e for e in events if e["type"] == "turn_complete"]
     assert completes
     rec = completes[0].get("recovery") or {}
-    # ハーネス側1件 + サーバー側2件 = 3件の破損を観測し、ターン自体は完走した
-    assert rec.get("parse_failures") == 3
+    # サーバー側2件の破損を観測し、ターン自体は完走した。step 3 の
+    # ハーネス側破損は JSON 修復で救済され実行に回るため、破損として数えない
+    # （2026-12-06 の寛容修復の仕様変更に伴う期待値更新）。
+    assert rec.get("parse_failures") == 2
     assert rec.get("server_parse_failures") == 2
     assert rec.get("recovered") is True
 
@@ -281,15 +283,15 @@ async def test_recovery_boosts_budget_and_disables_thinking(tmp_path: Path) -> N
     params = client.gen_params
     # step 1 は通常予算（4096 / thinking あり）
     assert params[0] == (4096, True)
-    # step 3 のハーネス側・打ち切り形跡ありの失敗を受け、step 4 の初回生成から
-    # ブーストされる（8192 / thinking なし）
-    assert params[3] == (8192, False)
-    # サーバー側 500 のリトライもブースト継続
+    # step 3 のハーネス側破損は JSON 修復で救済されるため、この時点では
+    # まだブーストされない（2026-12-06 の寛容修復の仕様変更に伴う更新）
+    assert params[3] == (4096, True)
+    # サーバー側 500（打ち切り形跡あり）のリトライからブーストされる
     assert params[4] == (8192, False)
     completes = [e for e in events if e["type"] == "turn_complete"]
     assert completes and (completes[0].get("recovery") or {}).get(
         "boosted_generations", 0
-    ) >= 2
+    ) >= 1
 
 
 @pytest.mark.asyncio
@@ -307,8 +309,9 @@ async def test_boost_escalates_with_retries(tmp_path: Path) -> None:
     _ = [ev async for ev in runner.run_turn(user_text="スクリプトを再開して")]
 
     params = client.gen_params
-    # step4 の試行列: pending boost 1 → リトライで 1, 2, 3 と上がる
-    assert params[3][0] == 8192
+    # step4 の試行列: step 3 の破損は修復で救済されるため初回は通常予算、
+    # サーバー側リトライで boost 1, 2, 3 と上がる（同上の仕様変更で1つ後ろへ）
+    assert params[3][0] == 4096
     assert params[4][0] == 8192
     assert params[5][0] == 16384
     assert params[6][0] == 32768

@@ -76,6 +76,11 @@ CHUNKED_WRITE_RULE = (
     "大きな内容を 1 回の write_file に詰め込んではならない（JSON が壊れて失敗する）。"
 )
 
+EDIT_FILE_GUIDANCE = (
+    "【edit_file の注意】edit_file の new_text は短く保ち、"
+    "複数行の大きな置換は write_file_chunk での書き直しを使うこと。"
+)
+
 
 def build_system_prompt(
     workspace_dir: str,
@@ -95,6 +100,7 @@ def build_system_prompt(
         "画像ファイル（レンダリング結果・生成画像・スクリーンショット等）を生成または受け取ったら、その内容をユーザーへ報告する前に、必ず view_image で実際に画像を確認してください。",
         "view_image で確認していない要素については「できている」「含まれている」と報告せず、未確認であることを明示してください。スクリプトやコードの意図と、実際の画像の内容は別物として扱ってください。",
         CHUNKED_WRITE_RULE,
+        EDIT_FILE_GUIDANCE,
         "成果物（ファイルの作成・変更、コマンド実行による生成物など）がある作業では、最終報告の前に自動で検収ステップが入ります。検収では元の依頼と成果物を突き合わせ、不一致があれば報告前に直し、直しきれない点は「未達」として正直に報告してください。",
         "ツール不要な質問・会話・約束事の共有には、ツールを呼ばずに簡潔かつ丁寧に回答してください。",
         "過去の記憶（ユーザーの好み・約束事・前提）がある場合は自然に反映してください。",
@@ -217,7 +223,117 @@ def resolve_sampling(config: HarnessConfig, *, agent_mode: bool) -> dict[str, An
     return params
 
 
-def _parse_tool_arguments(raw_args: str) -> tuple[dict[str, Any], str | None]:
+# ツールごとの必須引数キー。修復した引数を実行してよいか判定するために使う
+# （厳密パースが成功した場合は従来どおりツール側の検証に委ね、ここでは縛らない）。
+_TOOL_REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
+    "read_file": ("path",),
+    "view_image": ("path",),
+    "write_file": ("path", "content"),
+    "write_file_chunk": ("path", "content", "mode"),
+    "edit_file": ("path", "old_text", "new_text"),
+    "run_shell": ("command",),
+    "web_search": ("query",),
+    "web_fetch": ("url",),
+    "update_plan": ("steps",),
+}
+
+
+def _escape_raw_controls_in_strings(raw: str) -> str:
+    """JSON 文字列リテラルの中にある生の制御文字（改行・タブ等）をエスケープする。
+
+    2026-12-06 の本番事象: モデルが edit_file の new_text に生の改行を
+    そのまま埋め込み、JSON として不正になった（Expecting ',' delimiter）。
+    文字列の外にある改行は JSON の空白として合法なので触らない。
+    """
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                out.append(ch)
+                escaped = True
+            elif ch == '"':
+                out.append(ch)
+                in_str = False
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif ord(ch) < 0x20:
+                out.append(f"\\u{ord(ch):04x}")
+            else:
+                out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+    return "".join(out)
+
+
+def _close_truncated_json(text: str) -> str:
+    """打ち切られた JSON を、開いている文字列と括弧をスタック順に閉じて補完する。"""
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+    out = text
+    if in_str:
+        if escaped:
+            out += '"'
+        out += '"'
+    closers = {"{": "}", "[": "]"}
+    while stack:
+        out += closers[stack.pop()]
+    return out
+
+
+def _repair_tool_arguments(raw: str) -> dict[str, Any] | None:
+    """壊れたツール引数 JSON の決定的サルベージを試す。直らなければ None。
+
+    (a) 文字列内の生の制御文字をエスケープ、(b) 打ち切りなら文字列と括弧を
+    閉じる、の順に試し、 dict としてパースできたらそれを返す。
+    """
+    candidates: list[str] = []
+    escaped = _escape_raw_controls_in_strings(raw)
+    if escaped != raw:
+        candidates.append(escaped)
+    closed = _close_truncated_json(escaped)
+    if closed not in candidates:
+        candidates.append(closed)
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _parse_tool_arguments(
+    raw_args: str, tool_name: str | None = None
+) -> tuple[dict[str, Any], str | None]:
     raw = (raw_args or "").strip()
     if not raw:
         return {}, None
@@ -227,6 +343,16 @@ def _parse_tool_arguments(raw_args: str) -> tuple[dict[str, Any], str | None]:
             return parsed, None
         return {}, f"ツール引数は JSON オブジェクトである必要があります: {raw[:200]}"
     except json.JSONDecodeError as exc:
+        repaired = _repair_tool_arguments(raw)
+        if repaired is not None:
+            required = _TOOL_REQUIRED_ARGS.get(tool_name or "")
+            if required is None or all(k in repaired for k in required):
+                logger.warning(
+                    "tool-call arguments repaired: tool=%s err=%s",
+                    tool_name or "?",
+                    exc,
+                )
+                return repaired, None
         return {}, f"ツール引数の JSON パースに失敗しました: {exc} (raw={raw[:200]})"
 
 
@@ -513,6 +639,22 @@ def _detect_repetition_loop(text: str) -> tuple[int, int] | None:
     return None
 
 
+def _edit_file_defect_guidance(*, force_switch: bool = False) -> str:
+    """edit_file の JSON 破損に特化した回復指示。"""
+    text = (
+        "【edit_file の破損対策】new_text/old_text に生の改行を含む複数行編集が壊れている可能性が高い。"
+        "edit_fileでの複数行置換をやめ、(a) 1行だけの小さな edit_file に分けるか、"
+        "(b) その部分を含むファイルを write_file_chunk で書き直すこと。同じ引数を再送するな。"
+    )
+    if force_switch:
+        text += (
+            "【方法の強制切替】同じ箇所の破損が繰り返されたため、次の応答では edit_file を一切使うな。"
+            "write_file_chunk でのファイル書き直し、または write_file_chunk で小さなパッチ用 "
+            "Python スクリプトを書いて run_shell で実行する方法（heredoc は使うな）に切り替えること。"
+        )
+    return text
+
+
 def _build_parse_failure_feedback(
     exc: BaseException,
     *,
@@ -564,15 +706,23 @@ def _build_parse_failure_feedback(
             "同じ内容をそのまま再送しても同じ結果になります。"
             "破損箇所を含む部分は、さらに小さく分割するか、書き方自体を変えてください。"
         )
+    error_note = f"実際のエラー: {' '.join(raw.split())[:240]}"
+    defect_note = ""
+    if tool_name == "edit_file":
+        defect_note = _edit_file_defect_guidance(
+            force_switch=(attempt >= 2 and same_failure_column is not None)
+        )
     if oversized:
         return (
             f"【システム通知: ツールコールの自動回復 {attempt}/{max_retries} 回目】"
             f"{detail}。{same_note}"
+            f"{error_note}。{defect_note}"
             f"{_oversized_split_guidance()}その方法で作業を続行してください。"
         )
     return (
         f"【システム通知: ツールコールの自動回復 {attempt}/{max_retries} 回目】"
         f"{detail}。{same_note}"
+        f"{error_note}。{defect_note}"
         f"{_escalation_guidance(level)}その方法で作業を続行してください。"
     )
 
@@ -598,6 +748,8 @@ def _parse_error_tool_result(
             + _escalation_guidance(level)
             + "）"
         )
+    if tool_name == "edit_file":
+        guidance += "\n（注意: " + _edit_file_defect_guidance(force_switch=(level >= 2)) + "）"
     return ToolResult(
         name=tool_name or "unknown",
         ok=False,
@@ -1176,7 +1328,7 @@ class AgentRunner:
             fn = tc.get("function") or {}
             tool_name = str(fn.get("name") or "")
             raw_args = str(fn.get("arguments") or "")
-            parsed_args, parse_err = _parse_tool_arguments(raw_args)
+            parsed_args, parse_err = _parse_tool_arguments(raw_args, tool_name=tool_name)
             prepared.append((call_id, tool_name, parsed_args, parse_err, raw_args))
 
         def _make_parse_error_result(
@@ -2002,7 +2154,7 @@ class AgentRunner:
                     fn = tc.get("function") or {}
                     t_name = str(fn.get("name") or "")
                     raw_args = str(fn.get("arguments") or "")
-                    parsed_args, parse_err = _parse_tool_arguments(raw_args)
+                    parsed_args, parse_err = _parse_tool_arguments(raw_args, tool_name=t_name)
                     yield {
                         "type": "tool_start",
                         "step": step,
